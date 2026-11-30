@@ -1,0 +1,9 @@
+build/
+dist/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.log
+*.sav
+.env

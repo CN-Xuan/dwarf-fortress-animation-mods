@@ -1,0 +1,8 @@
+[ID:dwarf_actions_playtest]
+[NUMERIC_VERSION:4031]
+[DISPLAYED_VERSION:0.6.4]
+[EARLIEST_COMPATIBLE_NUMERIC_VERSION:3002]
+[EARLIEST_COMPATIBLE_DISPLAYED_VERSION:0.3.1-render.1]
+[AUTHOR:夜葵]
+[NAME:Dwarf Actions]
+[DESCRIPTION:Layered walks, work and breathing poses, and fortress simulation speed controls. Switch to a compatible Dwarf Walking renderer in-game.]

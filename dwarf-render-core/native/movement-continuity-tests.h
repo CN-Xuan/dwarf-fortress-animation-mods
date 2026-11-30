@@ -1,0 +1,391 @@
+static int motion_fixture_active;
+static MotionResult *motion_fixture_get(void *m,MotionResult *out,const void *vp,uint8_t layer,int x,int y){
+    (void)m;(void)vp;(void)y;
+    *out=layer==1?(MotionResult){.active=motion_fixture_active && x==10,.sx=9,.sy=20,.progress=.5f,.movement_id=77}:
+        (MotionResult){.active=1,.sx=99,.sy=99,.progress=.2f,.movement_id=999};return out;
+}
+static int movement_continuity_tests(void){
+    int checks=0,failures=0;
+#define MOTION_CHECK(c) do{++checks;if(!(c)){++failures;printf("movement continuity line %d failed\n",__LINE__);}}while(0)
+    RenderFrame saved_frame=render_frame;Snapshot *saved_snapshot=snapshot_data,*saved_actors=actor_data;
+    FrameUse *saved_use=current_frame_use;HMODULE saved_module=smooth_module;GetMovementFn saved_get=original_get_movement;
+    void **saved_copy=copy_slot,**saved_copy_ex=copy_ex_slot,**saved_tick=tick_slot;LONG saved_enabled=enabled;
+    memset(motion_tracks,0,sizeof(motion_tracks));render_frame=(RenderFrame){0};
+    Unit unit={.id=42,.x=10,.y=20,.side=1,.retarget_ok=1,.gait=QUADRUPED_GAIT};MotionTrack track={.texpos=100};MotionResult out;
+    MotionResult raw={.active=1,.sx=9,.sy=20,.progress=0,.movement_id=77},empty={.progress=1};
+    MOTION_CHECK(!recover_center_motion(&track,&raw,10,20,&unit,100,&out));
+    MOTION_CHECK(recover_center_motion(&track,&empty,10,20,&unit,150,&out));
+    MOTION_CHECK(out.active && near_float(out.sx,9) && near_float(out.progress,.5f));
+    float before=out.sx+(10-out.sx)*motion_progress(170,100);
+    MOTION_CHECK(recover_center_motion(&track,&empty,11,20,&unit,170,&out));
+    MOTION_CHECK(out.progress==0 && near_float(out.sx,before) && out.movement_id>>63);
+    raw.sx=10;raw.progress=.5f;raw.movement_id=78;
+    MOTION_CHECK(recover_center_motion(&track,&raw,11,20,&unit,270,&out) && !out.active && out.progress==1);
+    MOTION_CHECK(recover_center_motion(&track,&raw,12,20,&unit,280,&out) && near_float(out.sx,11));
+    MOTION_CHECK(!recover_center_motion(&track,&empty,100,20,&unit,290,&out));
+    track=(MotionTrack){.texpos=100};raw=(MotionResult){.active=1,.sx=9,.sy=20,.progress=.5f,.movement_id=77};
+    recover_center_motion(&track,&raw,10,20,&unit,100,&out);track.seen=GetTickCount64()-FRAME_TTL_MS-1;
+    MOTION_CHECK(!recover_center_motion(&track,&empty,11,20,&unit,150,&out) && !track.motion.active);
+    Unit other=unit;other.id=43;
+    MOTION_CHECK(!recover_center_motion(&track,&empty,12,20,&other,160,&out) && track.id==43);
+    {
+        Unit walker={.id=42,.side=1,.retarget_ok=1};
+        MotionTrack stride={.texpos=100};
+        MotionResult first={.active=1,.sx=9,.sy=20,.progress=0,.movement_id=81};
+        MotionResult next={.active=1,.sx=10,.sy=20,.progress=0,.movement_id=82};
+        recover_center_motion(&stride,&first,10,20,&walker,100,&out);
+        float previous=motion_progress(150,100);
+        MOTION_CHECK(stride.walking.side==1 && !stride.walking.duration);
+        recover_center_motion(&stride,&next,11,20,&walker,150,&out);
+        MOTION_CHECK(out.active && out.progress==0 && near_float(out.sx,9+previous) && out.sy==20);
+        MOTION_CHECK(stride.walking.side==-1 && stride.walking.duration==56);
+        MOTION_CHECK(fabs(tracked_lean(&stride.walking,0)-step_angle(previous,1,1))<0.0001);
+        uint64_t id=out.movement_id;
+        recover_center_motion(&stride,&next,11,20,&walker,175,&out);
+        MOTION_CHECK(id==out.movement_id && out.progress>.4f && stride.walking.side==-1);
+        previous=tracked_progress(&stride,200);
+        float x=out.sx+(11-out.sx)*previous;
+        double lean=tracked_lean(&stride.walking,previous);
+        recover_center_motion(&stride,&empty,11,21,&walker,200,&out);
+        MOTION_CHECK(stride.walking.side==1 && out.movement_id!=id && near_float(out.sx,x) && out.sy==20);
+        MOTION_CHECK(fabs(tracked_lean(&stride.walking,0)-lean)<0.0001);
+        recover_center_motion(&stride,&empty,11,21,&walker,255,&out);
+        MOTION_CHECK(out.active && out.progress>.99f);
+        recover_center_motion(&stride,&empty,11,21,&walker,256,&out);
+        MOTION_CHECK(!out.active && out.progress==1 && tracked_lean(&stride.walking,1)==0);
+        recover_center_motion(&stride,&empty,11,21,&walker,350,&out);
+        MOTION_CHECK(!out.active && stride.start==200);
+        next.sx=11;next.sy=21;
+        recover_center_motion(&stride,&next,12,21,&walker,360,&out);
+        MOTION_CHECK(!stride.walking.duration && out.movement_id==82);
+        MotionTrack distant=stride;
+        MOTION_CHECK(!start_walking_handoff(&distant,&walker,15,21,380));
+        MotionTrack floor=stride;floor.walking=(WalkingStep){0};
+        MOTION_CHECK(!start_walking_handoff(&floor,&walker,13,21,380));
+        walker.gait=QUADRUPED_GAIT;
+        MOTION_CHECK(!start_walking_handoff(&stride,&walker,13,21,380));
+    }
+    memset(lower_motions,0,sizeof(lower_motions));
+#if DRC_ACTIONS /* profile */
+    {
+        uint64_t now=GetTickCount64();
+        FrameUse frame={0};
+        current_frame_use=&frame;
+        Snapshot sample={.timestamp=now,.floor_view_valid=1};
+        Unit walker={.id=42,.x=10,.y=20,.side=1,.retarget_ok=1,.walk_duration=600};
+        MotionTrack stride={.id=42,.texpos=100,.tx=9,.ty=20,.seen=now};
+        MOTION_CHECK(follow_walk_cadence(&stride,&sample,&walker,10,20,100,now,&out));
+        MOTION_CHECK(out.active && out.sx==9 && out.sy==20 && out.progress==0);
+        MOTION_CHECK(follow_walk_cadence(&stride,&sample,&walker,10,20,150,now+300,&out));
+        MOTION_CHECK(near_float(out.progress,.5f));
+        MOTION_CHECK(follow_walk_cadence(&stride,&sample,&walker,10,20,200,now+500,&out));
+        MOTION_CHECK(out.active && out.progress>.80f && out.progress<.85f);
+        float position=out.sx+(10-out.sx)*out.progress;
+        walker.x=11;walker.side=-1;sample.timestamp=now+500;
+        MOTION_CHECK(follow_walk_cadence(&stride,&sample,&walker,11,20,200,now+500,&out));
+        MOTION_CHECK(out.active && near_float(out.sx,position) && out.progress==0);
+        MOTION_CHECK(follow_walk_cadence(&stride,&sample,&walker,11,20,350,now+950,&out));
+        MOTION_CHECK(out.active && near_float(out.progress,.75f));
+        MOTION_CHECK(follow_walk_cadence(&stride,&sample,&walker,11,20,400,now+1100,&out));
+        MOTION_CHECK(!out.active && out.progress==1);
+        walker.retarget_ok=0;
+        MOTION_CHECK(follow_walk_cadence(&stride,&sample,&walker,11,20,400,now+1100,&out));
+        MOTION_CHECK(!out.active && out.sx==11 && !stride.walking.real_start);
+        current_frame_use=saved_use;
+    }
+#else /* DRC_ACTIONS */
+#endif /* DRC_ACTIONS */
+    Unit lower_unit={.id=72,.x=10,.y=20,.side=-1};
+    out=(MotionResult){.active=1,.sx=9,.sy=20,.progress=.5f,.movement_id=127};
+    lower_center_motion(&out,&lower_unit,99,1,150);
+    render_frame.key.x=1;lower_unit.x=9;
+    out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,99,1,160);
+    MOTION_CHECK(out.active && near_float(out.sx,8) && out.progress>.5f && out.movement_id==127);
+    out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,100,1,165);
+    MOTION_CHECK(!out.active); /* A different sprite cannot inherit the step. */
+    render_frame.key.x=2;lower_unit.x=8;
+    out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,99,1,170);
+    MOTION_CHECK(out.active && near_float(out.sx,7) && out.progress>.6f && out.movement_id==127);
+    render_frame.key.z++;
+    out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,99,1,180);
+    MOTION_CHECK(!out.active);
+    render_frame.key=(FrameKey){0};
+    {
+        const char cat_wire[]="44 10 20 -1 0 2\n";
+        Snapshot *cat=parse_snapshot(cat_wire,sizeof(cat_wire)-1);
+        Proxy proxies[]={
+            {.layer=1,.sx=9,.sy=20,.tx=10,.ty=20,.texpos=100,.progress=.4f,.texture=(void *)5,.movement_id=12},
+            {.layer=8,.sx=9,.sy=19,.tx=10,.ty=19,.texpos=700,.progress=.4f,.texture=(void *)6,.movement_id=12},
+            {.layer=8,.sx=9,.sy=20,.tx=10,.ty=20,.texpos=701,.progress=.4f,.texture=(void *)7,.movement_id=12},
+        };
+        Context context={0};head_status_count=1;head_status_tiles[0]=700;
+        MOTION_CHECK(cat && prepare_draws(&context,proxies,3,0,0,48,cat,10));
+        if(context.count==3){
+            MOTION_CHECK(context.draws[1].bubble && context.draws[1].angle==0 && context.draws[1].lift>8);
+            MOTION_CHECK(context.draws[0].lift==context.draws[1].lift && !context.draws[2].eligible);
+        }
+        head_status_count=0;free_draws(&context);free_snapshot(cat);
+    }
+    int dim=32;memcpy(render_frame.viewport+4,&dim,4);memcpy(render_frame.viewport+8,&dim,4);
+    int32_t center[32*32]={0};center[10*32+20]=100;center[20*32+20]=200;render_frame.arrays[13]=center;
+    FrameUse use={0};current_frame_use=&use;
+    const char citizens[]="42 10 20 1 1\n43 20 20 -1 1\n",actors[]="42 10 20 1\n43 20 20 1\n900 10 20 1\n";
+    snapshot_data=parse_snapshot(citizens,sizeof(citizens)-1);actor_data=parse_snapshot(actors,sizeof(actors)-1);
+    MOTION_CHECK(snapshot_data && actor_data);
+    if(snapshot_data && actor_data){
+        MotionTrack *known=motion_track(100,1);*known=(MotionTrack){.texpos=100,.id=42,.tx=10,.ty=20,.seen=GetTickCount64(),.key=render_frame.key};Unit found;
+        MOTION_CHECK(resolve_visual_unit(snapshot_data,100,10,20,&found) && found.id==42);
+        center[10*32+20]=999;use.motion_prepared=0;
+        MOTION_CHECK(!resolve_visual_unit(snapshot_data,999,10,20,&found));
+        center[10*32+20]=100;center[20*32+20]=100;use.motion_prepared=0;
+        MOTION_CHECK(!resolve_visual_unit(snapshot_data,100,10,20,&found));
+        MOTION_CHECK(resolve_visual_unit(snapshot_data,100,20,20,&found) && found.id==43);
+        free(actor_data);const char one[]="42 10 20 1\n";actor_data=parse_snapshot(one,sizeof(one)-1);
+        center[20*32+20]=0;use.motion_prepared=0;memset(motion_tracks,0,sizeof(motion_tracks));
+        uint8_t *base=calloc(1,0x57080);MOTION_CHECK(base!=NULL);
+        if(base){
+            smooth_module=(HMODULE)base;uint32_t *manager=(uint32_t *)(base+0x57050);*manager=150;
+            void *a=(void *)copy_wrapper,*b=(void *)copy_ex_wrapper,*c=(void *)tick_wrapper;
+            copy_slot=&a;copy_ex_slot=&b;tick_slot=&c;enabled=1;original_get_movement=motion_fixture_get;motion_fixture_active=1;
+            int32_t designations[32*32]={0};render_frame.arrays[23]=designations;
+            head_status_count=1;head_status_tiles[0]=700;designations[10*32+19]=700;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+            MOTION_CHECK(out.active && near_float(out.sx,9) && near_float(out.sy,19) && out.progress==.5f);
+            MOTION_CHECK(!out.inherited && out.movement_id==77);
+            get_movement_wrapper(manager,&out,render_frame.viewport,4,10,19);
+            MOTION_CHECK(out.active && out.inherited && out.movement_id==77 && near_float(out.sy,19));
+            snapshot_data->floor_view_valid=1;
+            use.camera_pan=1;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(out.active && near_float(out.sx,9) && near_float(out.progress,.5f));
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+            MOTION_CHECK(out.active && near_float(out.sy,19) && out.movement_id==77);
+            /* Pixel scrolling must preserve the source, phase and actor. */
+            render_frame.key.ox=7;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(out.active && near_float(out.sx,9) && near_float(out.progress,.5f));
+            /* A one-cell camera move translates both ends, not the phase. */
+            render_frame.key.x=1;snapshot_data->view_x=1;
+            snapshot_data->units[0].x=9;actor_data->units[0].x=9;
+            center[10*32+20]=0;center[9*32+20]=100;use.motion_prepared=0;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,9,20);
+            MOTION_CHECK(out.active && near_float(out.sx,8) && near_float(out.progress,.5f) && out.movement_id==77);
+            /* A real step during the pan starts at the prior visible point. */
+            snapshot_data->units[0].x=10;actor_data->units[0].x=10;
+            center[9*32+20]=0;center[10*32+20]=100;use.motion_prepared=0;*manager=175;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(out.active && near_float(out.sx,8+motion_progress(175,100)) && out.progress==0);
+            /* A fresh stationary association ignores bogus camera motion. */
+            memset(motion_tracks,0,sizeof(motion_tracks));
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(!out.active && out.sx==10);
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(!out.active && out.sx==10);
+            /* Mismatched camera samples and torn foreground remain guarded. */
+            snapshot_data->view_x=0;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(!out.active && out.progress==1);
+            snapshot_data->view_x=1;use.foreground_transition=1;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(!out.active && out.progress==1);
+            use.foreground_transition=0;
+            render_frame.key=(FrameKey){0};snapshot_data->view_x=0;
+            snapshot_data->floor_view_valid=0;*manager=150;
+            memset(motion_tracks,0,sizeof(motion_tracks));
+            use.camera_pan=0;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(out.active && out.movement_id==77);
+            motion_fixture_active=0;*manager=250;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+            MOTION_CHECK(!out.active);
+#if DRC_ACTIONS /* profile */
+#else /* DRC_ACTIONS */
+            const char work_row[]="42 10 20 -3000\n";
+            WorkSnapshot *previous_work=work_data;
+            work_data=parse_work_snapshot(work_row,sizeof(work_row)-1);
+            snapshot_data->floor_view_valid=1;
+            center[20*32+20]=100;use.motion_prepared=0;
+            get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+            MOTION_CHECK(out.active && out.movement_id==(STATIONARY_POSE_FLAG|42));
+            free(work_data);work_data=previous_work;
+            snapshot_data->floor_view_valid=0;
+            center[20*32+20]=0;use.motion_prepared=0;
+#endif /* DRC_ACTIONS */
+            get_movement_wrapper(manager,&out,(void *)123,8,10,19);
+            MOTION_CHECK(out.active && out.sx==99 && out.movement_id==999);
+            get_movement_wrapper(manager,&out,render_frame.viewport,7,10,19);
+            MOTION_CHECK(out.active && out.sx==99 && out.movement_id==999);
+            foot_status_count=2;foot_status_tiles[0]=500;foot_status_tiles[1]=501;
+            MOTION_CHECK(is_foot_status(500) && is_foot_status(501) && !is_foot_status(0) && !is_foot_status(502));
+            designations[10*32+20]=500;motion_fixture_active=1;*manager=300;
+            memset(motion_tracks,0,sizeof(motion_tracks));
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+            MOTION_CHECK(out.active && out.sx==9 && out.sy==20 && out.progress==.5f && out.movement_id==77 && !out.inherited);
+            /* Snapshot moves first; producer still displays the prior cell. */
+            actor_data->units[0].x=11;snapshot_data->units[0].x=11;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+            MOTION_CHECK(out.active && out.sx==9 && out.sy==20 && out.movement_id==77);
+            actor_data->units[0].x=10;snapshot_data->units[0].x=10;
+            /* Prone/noncitizen actors still follow the unmodified center. */
+            Snapshot *citizen_snapshot=snapshot_data;snapshot_data=NULL;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+            MOTION_CHECK(out.active && out.sx==9 && out.sy==20 && out.movement_id==77);
+            snapshot_data=citizen_snapshot;
+            head_status_count=1;head_status_tiles[0]=700;
+            designations[10*32+19]=700;snapshot_data=NULL;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+            MOTION_CHECK(out.active && out.sx==9 && out.sy==19 && out.movement_id==77 && !out.inherited);
+            actor_data->units[0].x=11;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+            MOTION_CHECK(out.active && out.sx==9 && out.sy==19 && out.movement_id==77);
+            actor_data->units[0].x=10;
+            designations[10*32+19]=701;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+            MOTION_CHECK(out.sx==99 && out.movement_id==999);
+            snapshot_data=citizen_snapshot;
+#if DRC_ACTIONS /* profile */
+#else /* DRC_ACTIONS */
+            /* Terrain designations share layer 8 with status bubbles. A
+             * normal walking snapshot must not attach them to the unit below.
+             * The previous unknown-glyph check used snapshot_data=NULL and
+             * therefore did not exercise the visual-unit fallback. */
+#endif /* DRC_ACTIONS */
+            const int32_t terrain_glyphs[]={0,701,702};
+            LONG64 bubbles_before=bubble_motion_followed;
+            for(size_t i=0;i<sizeof(terrain_glyphs)/sizeof(terrain_glyphs[0]);++i){
+                designations[10*32+19]=terrain_glyphs[i];
+                get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+                MOTION_CHECK(out.active && out.sx==99 && out.sy==99 && out.progress==.2f && out.movement_id==999);
+            }
+            MOTION_CHECK(bubble_motion_followed==bubbles_before);
+            designations[10*32+19]=700;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+            MOTION_CHECK(out.active && out.sx==9 && out.sy==19 && out.movement_id==77);
+            head_status_count=0;
+            designations[10*32+20]=502;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+            MOTION_CHECK(out.sx==99 && out.movement_id==999);
+            designations[10*32+20]=501;actor_data->timestamp=GetTickCount64()-SNAPSHOT_TTL_MS-1;
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+            MOTION_CHECK(out.sx==99 && out.movement_id==999);
+            free(actor_data);actor_data=parse_snapshot(actors,sizeof(actors)-1);
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+            MOTION_CHECK(out.sx==99 && out.movement_id==999);
+            free(actor_data);actor_data=parse_snapshot(one,sizeof(one)-1);
+            motion_fixture_active=0;*manager=500;
+            memset(motion_tracks,0,sizeof(motion_tracks));
+            get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+            MOTION_CHECK(!out.active && out.progress==1);
+#if DRC_ACTIONS /* profile */
+            const char walking_rows[]="42 10 20 -1 1 w 70 240 2\n43 20 20 1 0 w 0 180\n";
+            free(snapshot_data);snapshot_data=parse_snapshot(walking_rows,sizeof(walking_rows)-1);
+            MOTION_CHECK(snapshot_data!=NULL);
+            if(snapshot_data && actor_data){
+                snapshot_data->floor_view_valid=1;
+                center[20*32+20]=100;use.motion_prepared=0;
+                float phase=-1;
+                MOTION_CHECK(observed_walk_phase(snapshot_data,&snapshot_data->units[0],10,20,
+                    snapshot_data->timestamp+50,&phase) && near_float(phase,.5f));
+                MOTION_CHECK(!observed_walk_phase(snapshot_data,&snapshot_data->units[0],10,20,
+                    snapshot_data->timestamp+170,&phase));
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(out.active && out.progress==1 && out.sx==10 && out.sy==20 && out.movement_id==(PLANTED_WALK_FLAG|42));
+                Proxy center_pose={.layer=1,.sx=out.sx,.sy=out.sy,.tx=10,.ty=20,.texpos=100,
+                    .progress=out.progress,.texture=(void *)5,.movement_id=out.movement_id};
+                Context ctx={0};
+                MOTION_CHECK(prepare_draws(&ctx,&center_pose,1,0,0,32,snapshot_data,0));
+                MOTION_CHECK(ctx.count && ctx.draws[0].walk_mesh && ctx.draws[0].walk_held==2 && ctx.draws[0].atlas_frame>=12 &&
+                    ctx.draws[0].walk_phase>0 && ctx.draws[0].walk_phase<1 && ctx.draws[0].rect.x==320);
+                free_draws(&ctx);
+                Proxy chained=center_pose;
+                chained.sx=8;chained.progress=.5f;chained.movement_id=78;
+                MOTION_CHECK(prepare_draws(&ctx,&chained,1,0,0,32,snapshot_data,0) &&
+                    ctx.draws[0].walk_mesh && ctx.draws[0].walk_chained && ctx.draws[0].rect.x==288);
+                free_draws(&ctx);
+                snapshot_data->units[0].retarget_ok=0;
+                MOTION_CHECK(prepare_draws(&ctx,&chained,1,0,0,32,snapshot_data,0) && !ctx.draws[0].eligible);
+                free_draws(&ctx);
+                snapshot_data->units[0].retarget_ok=1;
+                chained.sx=5;
+                MOTION_CHECK(prepare_draws(&ctx,&chained,1,0,0,32,snapshot_data,0) && !ctx.draws[0].eligible);
+                free_draws(&ctx);
+                get_movement_wrapper(manager,&out,render_frame.viewport,4,10,19);
+                MOTION_CHECK(out.active && out.inherited && out.movement_id==(PLANTED_WALK_FLAG|42));
+                get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+                MOTION_CHECK(!out.active);
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,20,20);
+                MOTION_CHECK(!out.active); /* Identical artwork, no matching occupant. */
+                use.foreground_transition=1;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(!out.active);
+                use.foreground_transition=0;
+                center[20*32+20]=0;use.motion_prepared=0;
+            }
+#else /* DRC_ACTIONS */
+#endif /* DRC_ACTIONS */
+            const char ramp_row[]="42 10 20 -1 1 0 100 -2 0 123\n";
+            free(snapshot_data);snapshot_data=parse_snapshot(ramp_row,sizeof(ramp_row)-1);
+            MOTION_CHECK(snapshot_data!=NULL);
+            if(snapshot_data){
+                snapshot_data->floor_view_valid=1;
+                snapshot_data->view_z=1;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(!out.active); /* Different floor snapshot. */
+                snapshot_data->view_z=0;
+                center[9*32+20]=12345;use.motion_prepared=0;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(!out.active); /* Occupied main source. */
+                center[9*32+20]=0;use.motion_prepared=0;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(out.active && out.sx==9 && out.sy==20 && out.progress==0 && out.movement_id>>62==3);
+                uint64_t ramp_id=out.movement_id;
+                *manager=550;get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+                MOTION_CHECK(out.active && out.sx==9 && out.progress==.5f && out.movement_id==ramp_id);
+                *manager=600;get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(!out.active && out.progress==1 && out.movement_id==ramp_id); /* No restart. */
+                snapshot_data->units[0].floor_dx=-1;snapshot_data->units[0].floor_serial=124;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(out.active && out.sx==9.5f && out.movement_id!=ramp_id);
+            }
+            const char stair_row[]="42 10 20 1 1 0 100 0 0 125 1\n";
+            free(snapshot_data);snapshot_data=parse_snapshot(stair_row,sizeof(stair_row)-1);
+            MOTION_CHECK(snapshot_data && snapshot_data->floor_step_count==1);
+            if(snapshot_data){
+                snapshot_data->floor_view_valid=1;
+                memset(motion_tracks,0,sizeof(motion_tracks));*manager=700;
+                LowerFrame old_lower=lower_frames[0];
+                int32_t previous_center[32*32]={0};previous_center[10*32+20]=100;
+                const int32_t *lower_center=previous_center;
+                lower_frames[0]=(LowerFrame){.valid=1,.timestamp=GetTickCount64(),.key=render_frame.key};
+                memcpy(lower_frames[0].viewport+0x28+13*sizeof(void *),&lower_center,sizeof(lower_center));
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(!out.active); /* The other floor still shows the same sprite. */
+                lower_frames[0]=old_lower;
+                use.foreground_transition=1;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(!out.active); /* A cached view disagrees with the visible foreground. */
+                use.foreground_transition=0;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(out.active && near_float(out.sy,20.26f) && out.sx==10 && out.progress==0);
+                uint64_t stair_id=out.movement_id;
+                MOTION_CHECK((stair_id&MOTION_KIND_MASK)==STAIR_MOTION_KIND);
+                *manager=750;get_movement_wrapper(manager,&out,render_frame.viewport,8,10,20);
+                MOTION_CHECK(out.active && near_float(out.sy,20.26f) && out.progress==.5f && out.movement_id==stair_id);
+                *manager=800;get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(!out.active && out.progress==1 && out.movement_id==stair_id);
+                snapshot_data->units[0].stair_direction=-1;snapshot_data->units[0].floor_serial=126;
+                get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                MOTION_CHECK(out.active && near_float(out.sy,19.74f) && out.movement_id!=stair_id);
+            }
+            foot_status_count=0;
+            free(base);
+        }
+    }
+    free(snapshot_data);free(actor_data);snapshot_data=saved_snapshot;actor_data=saved_actors;render_frame=saved_frame;
+    current_frame_use=saved_use;smooth_module=saved_module;original_get_movement=saved_get;
+    copy_slot=saved_copy;copy_ex_slot=saved_copy_ex;tick_slot=saved_tick;enabled=saved_enabled;
+    memset(motion_tracks,0,sizeof(motion_tracks));memset(visible_textures,0,sizeof(visible_textures));
+    memset(status_bindings,0,sizeof(status_bindings));
+    printf("overlap/bubble continuity: %d checks; failures=%d\n",checks,failures);return failures;
+#undef MOTION_CHECK
+}

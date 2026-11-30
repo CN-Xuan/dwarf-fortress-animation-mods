@@ -1,0 +1,8 @@
+[ID:dwarf_step]
+[NUMERIC_VERSION:2060]
+[DISPLAYED_VERSION:0.2.10]
+[EARLIEST_COMPATIBLE_NUMERIC_VERSION:2001]
+[EARLIEST_COMPATIBLE_DISPLAYED_VERSION:0.2.0-beta.1]
+[AUTHOR:夜葵]
+[NAME:Dwarf Walking]
+[DESCRIPTION:Dwarf stepping on ramps, connected stairs and visible lower floors. Lower-floor stepping can be disabled with dwarf-walking lower off. Humanoid stepping and cat/dog hops are on by default. Use dwarf-walking creatures off to disable them. Default-on optional directional facing; use dwarf-walking facing off/on. Alternating left/right stepping motion for standing dwarf citizens. Default 200ms visual transition. Requires Windows x64, DF 53.17, DFHack 53.17-r1 and SDL 2D. By 夜葵.]
