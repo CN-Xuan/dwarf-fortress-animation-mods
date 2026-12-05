@@ -22,6 +22,21 @@ The supported runtime is Windows x64 with Steam Dwarf Fortress 53.17, DFHack 53.
 
 The builder runs the native self-tests and writes the mod folders under `build/mods/` by default. For in-game testing, copy the desired folder into the local Dwarf Fortress data directory's `mods/` folder, fully restart DF with DFHack, and load a test fortress. Keep one installed copy of each mod ID in the test environment so DFHack loads the intended scripts. Run `dwarf-actions status` or `dwarf-walking status` in the DFHack console to check which build and renderer loaded.
 
+### Collecting renderer status for a bug report
+
+These steps target the supported Windows and DFHack 53.17-r1 setup. Include the status for the mod involved in the problem; if Actions and Walking interact, include both.
+
+1. Launch Dwarf Fortress with DFHack and load the affected fortress. Wait until the map is loaded.
+2. Find the DFHack console window that opens alongside the game; check the taskbar or use Alt+Tab if it is behind the game window.
+3. Run the matching command and press Enter:
+   - `dwarf-actions status` for mining, woodcutting, work poses, or other Actions animations.
+   - `dwarf-walking status` for walking animations.
+4. For missing mining or woodcutting animations, move the camera so the affected worker is visible on the current floor and collect the status while that worker is performing the job. This lets the status include the active actors and renderer state.
+5. Copy the complete command and JSON output, including any `error` or `native` fields. Use the console window's normal selection and copy commands (for example, drag to select in Windows Terminal and press Ctrl+Shift+C, or use **Edit → Mark** and **Edit → Copy** in the classic Windows console).
+6. Paste the output into the GitHub issue under a **Renderer status** heading. Also include the mod version, DF and DFHack versions, operating system, graphics renderer, other graphics mods, and the steps to reproduce the problem.
+
+Do not trim the JSON to only the fields that look relevant. If the command prints an error instead of JSON, copy that error as well.
+
 ## Contribute
 
 - Share animation ideas, clips or feedback in [Discussions](https://github.com/CN-Xuan/dwarf-fortress-animation-mods/discussions).
