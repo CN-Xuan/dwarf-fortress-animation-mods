@@ -1,6 +1,14 @@
 static int test_swing_copies,test_swing_error;
+static FRect test_swing_dest;
+static FPoint test_swing_pivot;
+static int test_swing_mirror;
+static void *test_swing_texture;
 static int test_swing_copy(void *renderer,void *texture,const void *src,const FRect *dest,double angle,const FPoint *pivot,int mirror) {
     ++test_swing_copies;
+    test_swing_dest=*dest;
+    if(pivot)test_swing_pivot=*pivot;
+    test_swing_mirror=mirror;
+    test_swing_texture=texture;
     return test_swing_error;
 }
 static TextureVertex test_swing_vertices[4];
@@ -20,20 +28,74 @@ static int work_pose_tests(void) {
     const char *bad_coordinate="42 -1 20 1200\n";
     const char *mixed="42 10 20 -6000 28\n";
     const char *too_tall="42 10 20 0 51\n";
+    const char *hit_row="42 10 20 9300 h 140 -80 207\n";
+    const char *bad_hit="42 10 20 9300 h 161 -80 207\n";
+    const char *strike_row="42 10 20 -6000 a -3 220\n";
+    const char *bad_strike="42 10 20 0 a 0 220\n";
+    const char *thrust_row="42 10 20 11000 a 4 246 t 850\n";
+    const char *bad_thrust="42 10 20 11000 a 4 246 t 1001\n";
+    const char *dodge_row="42 10 20 0 d\n";
+    const char *bad_dodge="42 10 20 -6000 d\n";
     WORK_CHECK(!parse_work_snapshot(duplicate,strlen(duplicate)));
     WORK_CHECK(!parse_work_snapshot(bad_angle,strlen(bad_angle)));
     WORK_CHECK(!parse_work_snapshot(bad_coordinate,strlen(bad_coordinate)));
     WORK_CHECK(!parse_work_snapshot(mixed,strlen(mixed)));
     WORK_CHECK(!parse_work_snapshot(too_tall,strlen(too_tall)));
+    WORK_CHECK(!parse_work_snapshot(bad_hit,strlen(bad_hit)));
+    WorkSnapshot *hit=parse_work_snapshot(hit_row,strlen(hit_row));
+    WORK_CHECK(hit && hit->hit_count==1 && hit->poses[0].hit &&
+        hit->poses[0].hit_x==140 && hit->poses[0].hit_tint==207);
+    free(hit);
+    WorkSnapshot *strike=parse_work_snapshot(strike_row,strlen(strike_row));
+    WORK_CHECK(strike && strike->poses[0].strike_alpha==220 && strike->poses[0].attack_direction==-3 &&
+        strike->poses[0].swing_texpos==0 && !strike->poses[0].strike_thrust);
+    free(strike);
+    strike=parse_work_snapshot(thrust_row,strlen(thrust_row));
+    WORK_CHECK(strike && strike->poses[0].strike_thrust && strike->poses[0].strike_travel==850 &&
+        strike->poses[0].attack_direction==4);
+    free(strike);
+    WORK_CHECK(!parse_work_snapshot(bad_thrust,strlen(bad_thrust)));
+    WORK_CHECK(!parse_work_snapshot(bad_strike,strlen(bad_strike)));
+    WORK_CHECK(!parse_work_snapshot(bad_dodge,strlen(bad_dodge)));
+    for(int direction=-4;direction<=4;++direction){
+        if(!direction)continue;
+        Draw draw={.rect={100,100,48,48},.strike_alpha=240,.strike_direction=direction};
+        const FPoint center=strike_center(&draw);
+        TextureVertex points[24];
+        strike_mesh(&draw,points);
+        for(int i=0;i<24;++i){
+            WORK_CHECK(fabsf(points[i].position.x-center.x)<=48*.55f &&
+                fabsf(points[i].position.y-center.y)<=48*.55f &&
+                points[i].color.a>0 && points[i].color.a<=240);
+        }
+        draw.strike_thrust=1;
+        const FPoint axis=strike_axis(direction);
+        thrust_mesh(&draw,points);
+        const FPoint initial_tip=points[4].position;
+        draw.strike_travel=1000;
+        thrust_mesh(&draw,points);
+        const FPoint full_center=strike_center(&draw);
+        const FPoint final_tip=points[4].position;
+        WORK_CHECK((final_tip.x-initial_tip.x)*axis.x+(final_tip.y-initial_tip.y)*axis.y>48*.30f);
+        for(int i=0;i<12;++i){
+            float dx=points[i].position.x-full_center.x,dy=points[i].position.y-full_center.y;
+            WORK_CHECK(fabsf(axis.x*dy-axis.y*dx)<48*.075f &&
+                fabsf(dx)<=48*.55f && fabsf(dy)<=48*.55f && points[i].color.a<=240);
+        }
+    }
     const char *valid_swing="42 10 20 -6000 s 300 17 -1\n";
     WorkSnapshot *swing=parse_work_snapshot(valid_swing,strlen(valid_swing));
+#if DRC_ACTIONS
+    WORK_CHECK(!swing);
+#else
     WORK_CHECK(swing && swing->count==1 && swing->poses[0].swing_texpos==300 &&
         swing->poses[0].swing_frame==17 && swing->poses[0].swing_facing==-1 && !swing->breath_count);
+#endif
     free(swing);
 #if DRC_ACTIONS /* profile */
     const char *targeted="42 10 20 0 s 300 12 0 -2\n";
     swing=parse_work_snapshot(targeted,strlen(targeted));
-    WORK_CHECK(swing && swing->poses[0].swing_direction==-2 && !swing->poses[0].swing_facing);
+    WORK_CHECK(!swing);
 #else /* DRC_ACTIONS */
     const char *directed="42 10 20 0 s 300 17 1 3\n43 10 21 0 s 301 0 0 0\n";
     swing=parse_work_snapshot(directed,strlen(directed));
@@ -136,6 +198,51 @@ static int work_pose_tests(void) {
         context.draws[0].angle==-6 && context.draws[1].angle==-6);
     free_draws(&context);
 
+    {
+        WorkSnapshot *saved_work=work_data;
+        const char *attack="42 10 20 10000 a 1 0\n";
+        work_data=parse_work_snapshot(attack,strlen(attack));
+        WORK_CHECK(work_data && work_data->poses[0].attack_direction==1 && !work_data->poses[0].strike_alpha);
+        if(work_data){
+            work_data->x=100;work_data->y=150;work_data->z=9;
+            WORK_CHECK(prepare_draws(&context,proxies,2,0,0,32,snapshot_data,10));
+            if(context.count==2){
+                const Draw *body=context.draws,*part=body+1;
+                WORK_CHECK(body->attack_turn && part->attack_turn && body->angle==10 && part->angle==10);
+                WORK_CHECK(near_float(posed_rect(body).x,320) && near_float(posed_rect(part).x,288));
+                WORK_CHECK(near_float(posed_rect(part).x+posed_pivot(part).x,336));
+                CopyExFn saved_copy=original_copy_ex;
+                original_copy_ex=test_swing_copy;
+                test_swing_error=0;
+                WORK_CHECK(!draw_combat_attack(&context,part->texture,part,0) &&
+                    test_swing_texture==part->texture && test_swing_mirror==1 &&
+                    near_float(test_swing_dest.x,288) && near_float(test_swing_pivot.x,48));
+                original_copy_ex=saved_copy;
+            }
+            free_draws(&context);
+            work_data->poses[0].attack_direction=-1;
+            proxies[0].mirrored=proxies[1].mirrored=1;
+            WORK_CHECK(prepare_draws(&context,proxies,2,0,0,32,snapshot_data,10) &&
+                context.draws[0].attack_turn && context.draws[1].attack_turn);
+            free_draws(&context);
+            work_data->poses[0].attack_direction=1;
+            WORK_CHECK(prepare_draws(&context,proxies,2,0,0,32,snapshot_data,10) &&
+                !context.draws[0].attack_turn && !context.draws[1].attack_turn);
+            free_draws(&context);
+            work_data->poses[0].attack_direction=2;
+            WORK_CHECK(prepare_draws(&context,proxies,2,0,0,32,snapshot_data,10) &&
+                !context.draws[0].attack_turn && context.draws[0].angle==0 && context.draws[0].attack_y>0);
+            free_draws(&context);
+            work_data->poses[0].attack_direction=1;
+            proxies[0].mirrored=proxies[1].mirrored=0;
+            const Proxy ambiguous[]={proxies[0],proxies[1],proxies[1]};
+            WORK_CHECK(prepare_draws(&context,ambiguous,3,0,0,32,snapshot_data,10) &&
+                !draw_transformed(context.draws) && !draw_transformed(context.draws+1));
+            free_draws(&context);
+        }
+        free(work_data);work_data=saved_work;
+    }
+
     ++render_frame.key.z;
     WORK_CHECK(!matching_stationary_pose(42,10,20));
     --render_frame.key.z;
@@ -148,6 +255,9 @@ static int work_pose_tests(void) {
     free(work_data);
     const char *breath="42 10 20 0 50\n";
     work_data=parse_work_snapshot(breath,strlen(breath));
+#if DRC_ACTIONS
+    WORK_CHECK(!work_data);
+#else
     WORK_CHECK(work_data && work_data->breath_count==1);
     if (!work_data) goto cleanup;
     work_data->x=100;work_data->y=150;work_data->z=9;
@@ -175,6 +285,16 @@ static int work_pose_tests(void) {
         }
         WORK_CHECK(near_float(peak,1.6f));
     }
+    free_draws(&context);
+#endif
+    free(work_data);
+    work_data=parse_work_snapshot(dodge_row,strlen(dodge_row));
+    WORK_CHECK(work_data && work_data->dodge_count==1);
+    if (!work_data) goto cleanup;
+    work_data->x=100;work_data->y=150;work_data->z=9;
+    WORK_CHECK(matching_dodge(10,20) && !matching_dodge(11,20));
+    WORK_CHECK(prepare_draws(&context,proxies,2,0,0,32,snapshot_data,10) &&
+        !draw_transformed(context.draws) && !draw_transformed(context.draws+1));
     free_draws(&context);
     free_snapshot(actor_data);
     actor_data=parse_snapshot(collision,strlen(collision));

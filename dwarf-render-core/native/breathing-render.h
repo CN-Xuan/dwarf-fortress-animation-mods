@@ -57,24 +57,15 @@ static int breathing_mesh(const Draw *draw,VertexColor color,int mirror,
     return count*2;
 }
 
-#if DRC_ACTIONS /* profile */
 static int texture_vertex_color(void *texture,VertexColor *color) {
     return render_texture_geometry && get_texture_color && get_texture_alpha &&
         get_texture_color(texture,&color->r,&color->g,&color->b)==0 &&
         get_texture_alpha(texture,&color->a)==0;
 }
 
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 static int draw_breathing(void *renderer,void *texture,const Draw *draw,int mirror) {
     VertexColor color;
-#if DRC_ACTIONS /* profile */
     if(!texture_vertex_color(texture,&color)) return 0;
-#else /* DRC_ACTIONS */
-    if (!render_texture_geometry || !get_texture_color || !get_texture_alpha ||
-        get_texture_color(texture,&color.r,&color.g,&color.b)!=0 ||
-        get_texture_alpha(texture,&color.a)!=0) return 0;
-#endif /* DRC_ACTIONS */
     TextureVertex vertices[BREATHING_VERTICES];
     int indices[BREATHING_INDICES],index_count;
     int count=breathing_mesh(draw,color,mirror,vertices,indices,&index_count);

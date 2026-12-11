@@ -1,13 +1,16 @@
 /* Coordinate-relative poses from Dwarf Actions. Both readers and writers
  * use snapshot_lock so occupancy and the published poses can be checked together. */
-#if DRC_ACTIONS /* profile */
-typedef struct { int32_t id,x,y,millidegrees,breath_permille,swing_texpos,swing_frame,swing_facing,swing_direction; } WorkPose;
-#else /* DRC_ACTIONS */
-typedef struct { int32_t id,x,y,millidegrees,breath_permille,swing_texpos,swing_frame,swing_facing,swing_direction,targeted; } WorkPose;
-#endif /* DRC_ACTIONS */
+typedef struct {
+    int32_t id,x,y,millidegrees,breath_permille,swing_texpos,swing_frame,swing_facing,swing_direction;
+    int32_t hit,hit_x,hit_y,hit_tint;
+    int32_t attack_direction,strike_alpha,strike_thrust,strike_travel,dodge;
+#if !DRC_ACTIONS
+    int32_t targeted;
+#endif
+} WorkPose;
 typedef struct {
     uint64_t timestamp;
-    size_t count,breath_count;
+    size_t count,breath_count,hit_count,dodge_count;
     int32_t x,y,z;
     WorkPose poses[];
 } WorkSnapshot;
@@ -41,6 +44,7 @@ static WorkSnapshot *parse_work_snapshot(const char *text,size_t length) {
             if (!parse_integer(&p,finish,fields[i])) goto invalid;
         }
         if (p<finish && finish-p>=3 && p[0]==' ' && p[1]=='s' && p[2]==' ') {
+            if (DRC_ACTIONS) goto invalid;
             p+=3;
             if (!parse_integer(&p,finish,&pose.swing_texpos) || p==finish || *p++!=' ' ||
                 !parse_integer(&p,finish,&pose.swing_frame) || p==finish || *p++!=' ' ||
@@ -57,8 +61,37 @@ static WorkSnapshot *parse_work_snapshot(const char *text,size_t length) {
                 pose.targeted=1;
             }
 #endif /* DRC_ACTIONS */
+        } else if (finish-p>=3 && p[0]==' ' && p[1]=='a' && p[2]==' ') {
+            p+=3;
+            if(!parse_integer(&p,finish,&pose.attack_direction) || p==finish || *p++!=' ' ||
+               !parse_integer(&p,finish,&pose.strike_alpha) || !pose.attack_direction ||
+               pose.attack_direction< -4 || pose.attack_direction>4 ||
+               pose.strike_alpha<0 || pose.strike_alpha>255)goto invalid;
+            if(p<finish){
+                if(finish-p<4 || memcmp(p," t ",3) || !pose.strike_alpha)goto invalid;
+                p+=3;
+                if(!parse_integer(&p,finish,&pose.strike_travel) || pose.strike_travel<0 || pose.strike_travel>1000)
+                    goto invalid;
+                pose.strike_thrust=1;
+            }
+        } else if (finish-p>=3 && p[0]==' ' && p[1]=='h' && p[2]==' ') {
+            p+=3;
+            int32_t *hit[]={&pose.hit_x,&pose.hit_y,&pose.hit_tint};
+            for (int i=0;i<3;++i) {
+                if (i && (p==finish || *p++!=' '))goto invalid;
+                if (!parse_integer(&p,finish,hit[i]))goto invalid;
+            }
+            if(pose.hit_x< -160 || pose.hit_x>160 ||
+               pose.hit_y< -160 || pose.hit_y>160 || pose.hit_tint<0 || pose.hit_tint>255)goto invalid;
+            pose.hit=1;
+            ++next->hit_count;
+        } else if (finish-p==2 && p[0]==' ' && p[1]=='d') {
+            if(pose.millidegrees)goto invalid;
+            p+=2;
+            pose.dodge=1;
+            ++next->dodge_count;
         } else if (p<finish) {
-            if (*p++!=' ' || !parse_integer(&p,finish,&pose.breath_permille) || pose.millidegrees ||
+            if (DRC_ACTIONS || *p++!=' ' || !parse_integer(&p,finish,&pose.breath_permille) || pose.millidegrees ||
                 pose.breath_permille<1 || pose.breath_permille>50) goto invalid;
             ++next->breath_count;
         }

@@ -14,10 +14,6 @@ typedef struct {
     int side;
     uint32_t duration;
     float initial_lean;
-#if DRC_ACTIONS /* profile */
-    uint64_t real_start;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 } WalkingStep;
 typedef struct {
     int32_t texpos,id,tx,ty,floor_serial;
@@ -130,6 +126,20 @@ static const WorkPose *matching_stationary_pose(int32_t id,int x,int y) {
     const WorkPose *pose=bsearch(&key,work->poses,work->count,sizeof(WorkPose),work_id_compare);
     return pose && pose->x==x && pose->y==y ? pose:NULL;
 }
+static const WorkPose *matching_hit(int32_t texture,int x,int y) {
+    if(!work_data || !work_data->hit_count || texture<=0)return NULL;
+    int32_t id;
+    if(actor_occupancy(actor_data,x,y,&id)!=1)return NULL;
+    const WorkPose *pose=matching_stationary_pose(id,x,y);
+    return pose && pose->hit ? pose:NULL;
+}
+static int matching_dodge(int x,int y) {
+    if(!work_data || !work_data->dodge_count)return 0;
+    int32_t id;
+    if(actor_occupancy(actor_data,x,y,&id)!=1)return 0;
+    const WorkPose *pose=matching_stationary_pose(id,x,y);
+    return pose && pose->dodge;
+}
 static uint16_t swing_visible_tiles(int32_t id,int x,int y,uint16_t coverage) {
     /* The worker's own cell was verified by matching_stationary_pose. */
     for (int dy=0;dy<SWING_GRID;++dy) for (int dx=0;dx<SWING_GRID;++dx) {
@@ -141,26 +151,6 @@ static uint16_t swing_visible_tiles(int32_t id,int x,int y,uint16_t coverage) {
     }
     return coverage;
 }
-#if DRC_ACTIONS /* profile */
-static int walking_space_clear(int32_t id,const Proxy *center) {
-    int32_t occupant;
-    if(actor_occupancy(actor_data,center->tx,center->ty,&occupant)!=1 || occupant!=id) return 0;
-    float x=center->sx+(center->tx-center->sx)*center->progress;
-    float y=center->sy+(center->ty-center->sy)*center->progress;
-    int count=actor_occupancy(actor_data,(int)floorf(x+.5f),(int)floorf(y+.5f),&occupant);
-    return count==0 || (count==1 && occupant==id);
-}
-static int observed_walk_phase(const Snapshot *s,const Unit *unit,int x,int y,uint64_t now,float *phase) {
-    if (!unit->walk_duration || unit->x!=x || unit->y!=y || !s->floor_view_valid || s->depth ||
-        !current_frame_use || current_frame_use->foreground_transition || now<s->timestamp ||
-        s->view_x!=render_frame.key.x || s->view_y!=render_frame.key.y || s->view_z!=render_frame.key.z) return 0;
-    uint64_t age=now-s->timestamp+unit->walk_age;
-    if (age>=(uint64_t)unit->walk_duration) return 0;
-    *phase=(float)age/unit->walk_duration;
-    return 1;
-}
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 static void apply_stationary_pose(MotionResult *motion,const Unit *unit,int x,int y) {
     if ((motion->active && motion->progress<1) || unit->gait!=DWARF_GAIT ||
         !matching_stationary_pose(unit->id,x,y)) return;
@@ -231,69 +221,12 @@ static uint32_t motion_start(uint32_t now,float eased){
     float lo=0,hi=1;for(int i=0;i<16;++i){float m=(lo+hi)*.5f;if(m*m*(3-2*m)<eased)lo=m;else hi=m;}
     return now-(uint32_t)lroundf((lo+hi)*50);
 }
-#if DRC_ACTIONS /* profile */
-static float cadence_progress(const WalkingStep *step,uint64_t now){
-    float t=now<=step->real_start ? 0 : (now-step->real_start)/(float)step->duration;
-    if(t>=1)return 1;
-    /* Cruise through the tile and brake only at the end if there is no next step. */
-    if(t<=.88f)return t;
-    float tail=(t-.88f)/.12f;
-    return t+.12f*tail*tail*(1-tail);
-}
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 static float tracked_progress(const MotionTrack *track,uint32_t tick){
     if(!track->walking.duration)return motion_progress(tick,track->start);
-#if DRC_ACTIONS /* profile */
-    if(track->walking.real_start)return cadence_progress(&track->walking,walking_frame_time());
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     float t=(uint32_t)(tick-track->start)/(float)track->walking.duration;
     if(t>=1)return 1;
     /* Keep moving as the next step starts, then settle at its destination. */
     return t+t*t*(1-t);
-#if DRC_ACTIONS /* profile */
-}
-
-static int follow_walk_cadence(MotionTrack *track,const Snapshot *s,const Unit *unit,
-                               int x,int y,uint32_t tick,uint64_t now,MotionResult *out){
-    if(unit->gait!=DWARF_GAIT || track->id!=unit->id || now<track->seen || now-track->seen>FRAME_TTL_MS ||
-       memcmp(&track->key,&render_frame.key,sizeof(FrameKey)) ||
-       (track->motion.movement_id&(RAMP_MOTION_FLAG|STAIR_MOTION_FLAG)))return 0;
-    int same=track->tx==x && track->ty==y;
-    float progress=1;
-    if(track->motion.active)progress=track->walking.real_start ? cadence_progress(&track->walking,now) :
-        tracked_progress(track,tick);
-    if(same && track->walking.real_start){
-        if(!unit->retarget_ok){
-            track->motion=(MotionResult){.sx=(float)x,.sy=(float)y,.progress=1};
-            track->walking=(WalkingStep){.side=track->walking.side};
-            progress=1;
-        }
-        *out=track->motion;
-        out->active=progress<1;
-        out->progress=progress;
-        track->seen=now;
-        return 1;
-    }
-    if(abs(track->tx-x)>1 || abs(track->ty-y)>1 || (same && progress>=1))return 0;
-    float phase;
-    if(!observed_walk_phase(s,unit,x,y,now,&phase))return 0;
-
-    /* Use the last on-screen location as the next segment's source. The
-     * destination comes from an observed tile crossing, never a predicted move. */
-    float sx=track->motion.sx+(track->tx-track->motion.sx)*progress;
-    float sy=track->motion.sy+(track->ty-track->motion.sy)*progress;
-    if(fabsf(x-sx)>1.75f || fabsf(y-sy)>1.75f || (near_float(x,sx) && near_float(y,sy)))return 0;
-    uint32_t remaining=(uint32_t)fmaxf(1,(1-phase)*unit->walk_duration);
-    track->tx=x;track->ty=y;track->seen=now;track->start=tick;
-    track->walking=(WalkingStep){.side=unit->side,.duration=remaining,.real_start=now};
-    track->motion=(MotionResult){.active=1,.sx=sx,.sy=sy,
-        .movement_id=RECOVERED_MOTION_FLAG|++recovered_motion_serial};
-    *out=track->motion;
-    return 1;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 }
 static double tracked_lean(const WalkingStep *step,float progress){
     double lean=step_angle(progress,step->side,1);
@@ -305,11 +238,7 @@ static double tracked_lean(const WalkingStep *step,float progress){
 static double walking_angle(const Snapshot *s,const Proxy *center,const Unit *unit,double amount,int *side){
     if(current_frame_use && !s->depth && !(center->movement_id&(RAMP_MOTION_FLAG|STAIR_MOTION_FLAG))){
         const MotionTrack *track=motion_track(center->texpos,0);
-#if DRC_ACTIONS /* profile */
-        uint64_t now=walking_frame_time();
-#else /* DRC_ACTIONS */
         uint64_t now=GetTickCount64();
-#endif /* DRC_ACTIONS */
         if(track && track->walking.side && track->id==unit->id && track->tx==center->tx && track->ty==center->ty &&
            track->motion.movement_id==center->movement_id && now>=track->seen && now-track->seen<=FRAME_TTL_MS &&
            !memcmp(&track->key,&render_frame.key,sizeof(track->key))){
@@ -323,10 +252,6 @@ static int start_walking_handoff(MotionTrack *track,const Unit *unit,int x,int y
     if(!track->walking.side || !track->motion.active || unit->gait==QUADRUPED_GAIT ||
        abs(track->tx-x)>1 || abs(track->ty-y)>1 || (track->tx==x && track->ty==y))return 0;
     uint32_t elapsed=tick-track->start;
-#if DRC_ACTIONS /* profile */
-    if(track->walking.real_start)elapsed=(uint32_t)(walking_frame_time()-track->walking.real_start);
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     float p=tracked_progress(track,tick);
     if(p>=1 && (!track->walking.duration || elapsed>track->walking.duration+8))return 0;
     float sx=track->motion.sx+(track->tx-track->motion.sx)*p;
@@ -381,11 +306,7 @@ static int start_floor_motion(MotionTrack *track,MotionResult *out,const Unit *u
     return 1;
 }
 static int recover_center_motion(MotionTrack *track,const MotionResult *raw,int x,int y,const Unit *unit,uint32_t now,MotionResult *out){
-#if DRC_ACTIONS /* profile */
-    MotionTrack prior=*track;uint64_t real=walking_frame_time();
-#else /* DRC_ACTIONS */
     MotionTrack prior=*track;uint64_t real=GetTickCount64();
-#endif /* DRC_ACTIONS */
     int same=track->texpos && track->id==unit->id && real>=track->seen && real-track->seen<=FRAME_TTL_MS && !memcmp(&track->key,&render_frame.key,sizeof(FrameKey));
     if(same && (track->motion.movement_id>>63) && track->tx==x && track->ty==y){
         *out=track->motion;out->progress=tracked_progress(track,now);out->active=out->progress<1;track->seen=real;
@@ -533,13 +454,10 @@ static void pan_unit_motion(MotionTrack *track,const Unit *unit,int x,int y,uint
         track->key=*key;InterlockedIncrement64(&camera_pan_unit_rebases);
     }
     MotionResult empty={.progress=1};
-#if DRC_ACTIONS
-    if(!follow_walk_cadence(track,snapshot_data,unit,x,y,tick,now,out))
-#endif
-        recover_center_motion(track,&empty,x,y,unit,tick,out);
+    recover_center_motion(track,&empty,x,y,unit,tick,out);
     InterlockedIncrement64(&camera_pan_actors_followed);
 }
-static MotionResult *get_movement_wrapper(void *manager,MotionResult *out,const void *vp,uint8_t layer,int x,int y){
+static MotionResult *get_walking_movement(void *manager,MotionResult *out,const void *vp,uint8_t layer,int x,int y){
     original_get_movement(manager,out,vp,layer,x,y);
     if(lower_collect_snapshot && vp==lower_collect_viewport)return lower_movement(manager,out,vp,layer,x,y);
     if(!current_frame_use || vp!=render_frame.viewport || manager!=(uint8_t *)smooth_module+0x57050 || !InterlockedCompareExchange(&enabled,0,0) || !render_bindings_ready())return out;
@@ -558,11 +476,12 @@ static MotionResult *get_movement_wrapper(void *manager,MotionResult *out,const 
         if(x<0 || y<0 || x>=w || y>=h)return out;
         int32_t tex=((int32_t *)render_frame.arrays[13])[x*h+y];VisibleTexture *v=visible_texture(tex);
         if(!v)return out;
-#if DRC_ACTIONS /* profile */
-        AcquireSRWLockShared(&snapshot_lock);Unit unit;uint64_t now=walking_frame_time();
-#else /* DRC_ACTIONS */
         AcquireSRWLockShared(&snapshot_lock);Unit unit;uint64_t now=GetTickCount64();
-#endif /* DRC_ACTIONS */
+        if(matching_dodge(x,y)){
+            InterlockedIncrement64(&dodge_passthrough);
+            ReleaseSRWLockShared(&snapshot_lock);
+            return out;
+        }
         int valid=snapshot_data && actor_data && now>=snapshot_data->timestamp && now-snapshot_data->timestamp<=SNAPSHOT_TTL_MS && resolve_visual_unit(snapshot_data,tex,x,y,&unit);
         if(current_frame_use->camera_pan){
             valid=valid && snapshot_data->floor_view_valid && snapshot_data->view_x==render_frame.key.x &&
@@ -572,25 +491,20 @@ static MotionResult *get_movement_wrapper(void *manager,MotionResult *out,const 
             ReleaseSRWLockShared(&snapshot_lock);
             return out;
         }
-        if(valid){MotionTrack *t=v->count==1?motion_track(tex,1):NULL;uint32_t tick=*(uint32_t *)manager;
-            if(t && !start_floor_motion(t,out,&unit,snapshot_data,x,y,w,h,tick,now) &&
-#if DRC_ACTIONS /* profile */
-               !follow_walk_cadence(t,snapshot_data,&unit,x,y,tick,now,out) &&
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
-               recover_center_motion(t,out,x,y,&unit,tick,out))InterlockedIncrement64(&overlap_motion_recoveries);
-#if DRC_ACTIONS /* profile */
-            apply_stationary_pose(out,&unit,x,y);
-            float phase;
-            if ((!out->active || out->progress>=1) && !(out->movement_id&STATIONARY_POSE_FLAG) &&
-                observed_walk_phase(snapshot_data,&unit,x,y,now,&phase)) {
+        if(!out->active || out->progress>=1){
+            const WorkPose *hit=matching_hit(tex,x,y);
+            if(hit){
                 *out=(MotionResult){.active=1,.sx=(float)x,.sy=(float)y,.progress=1,
-                    .movement_id=PLANTED_WALK_FLAG|(uint32_t)unit.id};
+                    .movement_id=STATIONARY_POSE_FLAG|(uint32_t)hit->id};
+                ReleaseSRWLockShared(&snapshot_lock);
+                return out;
             }
         }
-#else /* DRC_ACTIONS */
-            apply_stationary_pose(out,&unit,x,y);}
-#endif /* DRC_ACTIONS */
+        if(valid){MotionTrack *t=v->count==1?motion_track(tex,1):NULL;uint32_t tick=*(uint32_t *)manager;
+            if(t && !start_floor_motion(t,out,&unit,snapshot_data,x,y,w,h,tick,now) &&
+               recover_center_motion(t,out,x,y,&unit,tick,out))InterlockedIncrement64(&overlap_motion_recoveries);
+            apply_stationary_pose(out,&unit,x,y);
+        }
         ReleaseSRWLockShared(&snapshot_lock);
 #ifdef DS_STATUS_MOTION_TRACE
         trace_status_motion(out,manager,1,x,y);
@@ -620,20 +534,61 @@ static MotionResult *get_movement_wrapper(void *manager,MotionResult *out,const 
     int32_t tex=((int32_t *)render_frame.arrays[13])[cx*h+cy];
     if(!tex || (layer==8 && !foot && ((int32_t *)render_frame.arrays[13])[x*h+y]))return out;
     AcquireSRWLockShared(&snapshot_lock);Unit unit;
+    if(matching_dodge(cx,cy)){
+        ReleaseSRWLockShared(&snapshot_lock);
+        return out;
+    }
     int valid;
     if(foot || head)valid=resolve_status_actor(tex,cx,cy);
-    else valid=resolve_visual_unit(snapshot_data,tex,cx,cy,&unit);
+    else valid=matching_hit(tex,cx,cy) || resolve_visual_unit(snapshot_data,tex,cx,cy,&unit);
     ReleaseSRWLockShared(&snapshot_lock);
     if(!valid)return out;
-    MotionResult center;get_movement_wrapper(manager,&center,vp,1,cx,cy);
-#if DRC_ACTIONS /* profile */
-    if(center.active && (layer!=8 || !(center.movement_id&(STATIONARY_POSE_FLAG|PLANTED_WALK_FLAG)))){
-#else /* DRC_ACTIONS */
+    MotionResult center;get_walking_movement(manager,&center,vp,1,cx,cy);
     if(center.active && (layer!=8 || !(center.movement_id&STATIONARY_POSE_FLAG))){
-#endif /* DRC_ACTIONS */
         *out=center;out->sx-=ax;out->sy-=ay;out->inherited=layer==8?0:1;
         if(layer==8)InterlockedIncrement64(foot?&foot_status_followed:&bubble_motion_followed);
     }
     else if(layer==8)*out=(MotionResult){.progress=1};
+    return out;
+}
+
+static MotionResult *get_movement_wrapper(void *manager,MotionResult *out,const void *vp,uint8_t layer,int x,int y) {
+    if (!DRC_ACTIONS) return get_walking_movement(manager,out,vp,layer,x,y);
+
+    original_get_movement(manager,out,vp,layer,x,y);
+    if (!current_frame_use || vp!=render_frame.viewport || manager!=(uint8_t *)smooth_module+0x57050 ||
+        !InterlockedCompareExchange(&enabled,0,0) || !render_bindings_ready()) return out;
+
+    int ax,ay;
+    if (!anchor_offsets(layer,&ax,&ay)) return out;
+    int cx=x+ax,cy=y+ay;
+    int w=*(int32_t *)(render_frame.viewport+4),h=*(int32_t *)(render_frame.viewport+8);
+    const int32_t *textures=render_frame.arrays[13];
+    if (cx<0 || cx>=w || cy<0 || cy>=h || !textures || !textures[cx*h+cy]) return out;
+
+    int32_t id=-1,occupant;
+    AcquireSRWLockShared(&snapshot_lock);
+    if (work_data && actor_occupancy(actor_data,cx,cy,&occupant)==1) {
+        const WorkPose *pose=matching_stationary_pose(occupant,cx,cy);
+        if (pose && pose->dodge) {
+            if (layer==1) InterlockedIncrement64(&dodge_passthrough);
+        } else if (pose && (!out->active || out->progress>=1)) {
+            Unit unit;
+            if (pose->hit || (find_unit(snapshot_data,cx,cy,&unit) && unit.id==occupant && unit.gait==DWARF_GAIT))
+                id=occupant;
+        }
+    }
+    ReleaseSRWLockShared(&snapshot_lock);
+
+    if (id<0) return out;
+    if (layer!=1) {
+        MotionResult center;
+        original_get_movement(manager,&center,vp,1,cx,cy);
+        if (center.active && center.progress<1) return out;
+    }
+    /* Only stationary overlays need synthetic proxies. Walking keeps the
+     * producer's source, destination, progress and movement ID. */
+    *out=(MotionResult){.active=1,.sx=(float)x,.sy=(float)y,.progress=1,
+        .movement_id=STATIONARY_POSE_FLAG|(uint32_t)id,.inherited=layer!=1};
     return out;
 }

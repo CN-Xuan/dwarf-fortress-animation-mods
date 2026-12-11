@@ -76,29 +76,11 @@ function M.work_swing(previous,actor,tick,atlas)
         x=actor.pos.x,y=actor.pos.y,z=actor.pos.z,phase=phase,facing=facing,
         turning=facing~=0 and elapsed<0,frame=actor.rest and 0 or M.swing_frame(actor.kind,phase)}
 end
-function M.walk_held_arms(unit)
-    local modes=df.inv_item_role_type
-    local held=0
-    for _,item in ipairs(unit.inventory) do
-        if item.mode==modes.Weapon or item.mode==modes.Hauled then
-            local index=item.body_part_id
-            local plan=unit.body.body_plan
-            local part=plan and index>=0 and plan.body_parts[index]
-            if not part then return 3 end
-            if part.token=='RH' then held=held|1
-            elseif part.token=='LH' then held=held|2
-            else return 3 end
-            if held==3 then return held end
-        end
-    end
-    return held
-end
 angle=M.angle
 breathing=M.breathing
 swing_frame=M.swing_frame
 swing_direction=M.swing_direction
 work_swing=M.work_swing
-walk_held_arms=M.walk_held_arms
 periods=M.periods
 mining_hits=M.mining_hits
 return M

@@ -20,20 +20,10 @@ typedef struct {
     uint8_t *storage,*scratch;void *arrays[FRAME_ARRAYS];
     _Alignas(8) uint8_t viewport[VIEWPORT_BYTES],gps[GPS_RENDER_BYTES];
 } RenderFrame;
-#if DRC_ACTIONS /* profile */
-typedef struct {const void *const *authorized_slot;void **import_slot;void *original_import;uint64_t animation_time;int fresh_capture,pan_sync_seen,visual_rejected,foreground_transition,camera_pan,motion_prepared,ramp_redraw,pose_redraw;unsigned lower_mask;} FrameUse;
-#else /* DRC_ACTIONS */
 typedef struct {const void *const *authorized_slot;void **import_slot;void *original_import;int fresh_capture,pan_sync_seen,visual_rejected,foreground_transition,camera_pan,motion_prepared,ramp_redraw,work_redraw;unsigned lower_mask;} FrameUse;
-#endif /* DRC_ACTIONS */
 static RenderFrame render_frame;
 static void *frame_gps_pointer=render_frame.gps;
 static __thread FrameUse *current_frame_use;
-#if DRC_ACTIONS /* profile */
-static uint64_t walking_frame_time(void) {
-    return current_frame_use && current_frame_use->animation_time ? current_frame_use->animation_time : GetTickCount64();
-}
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 static volatile LONG frame_epoch;
 static volatile LONG64 frame_captures,frame_replays,frame_cache_misses;
 static volatile LONG64 frame_import_restores,frame_import_failures;
@@ -219,11 +209,7 @@ static int prepare_render_frame(void *renderer,const Snapshot *s,FrameUse *use) 
     int same_view=s->floor_view_valid && s->view_x==key.x && s->view_y==key.y && s->view_z==key.z;
     *use=(FrameUse){.authorized_slot=s->viewport_slot,.import_slot=slot,.original_import=global,.fresh_capture=captured,
         .foreground_transition=transition,.camera_pan=render_frame.camera_until>now,.ramp_redraw=same_view && s->floor_step_count,
-#if DRC_ACTIONS /* profile */
-        .pose_redraw=same_view && (s->walk_deadline>now || work_view_ready(key.x,key.y,key.z,now)),
-#else /* DRC_ACTIONS */
         .work_redraw=same_view && work_view_ready(key.x,key.y,key.z,now),
-#endif /* DRC_ACTIONS */
         .lower_mask=same_view?visible_lower_steps(s,fresh_lower,x,y):0};return 1;
 }
 static int draw_render_frame(void *renderer,FrameUse *use) {
@@ -255,28 +241,15 @@ static int draw_render_frame(void *renderer,FrameUse *use) {
     }
     if(use->foreground_transition || use->camera_pan)use->lower_mask=0;
     if(!swap_slot(use->import_slot,use->original_import,&frame_gps_pointer)){InterlockedIncrement64(&frame_import_failures);return 0;}
-#if DRC_ACTIONS /* profile */
-    use->animation_time=GetTickCount64();
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     FrameUse *previous=current_frame_use;current_frame_use=use;
     int drawn=cleanup_render_footprints(renderer,use);
     if(drawn){
-#if DRC_ACTIONS /* profile */
-        /* Walking and work can both have a pose with no position delta.
-         * Allow a final pass after the last such pose clears. */
-        static int pose_previously_drawn;
-        int pose_redraw=use->pose_redraw && !use->foreground_transition && !use->camera_pan;
-        int force_pass=use->ramp_redraw || use->lower_mask || pose_redraw || pose_previously_drawn || (use->camera_pan && !use->foreground_transition);
-        pose_previously_drawn=pose_redraw;
-#else /* DRC_ACTIONS */
         /* A stationary worker can animate with no movement in the viewport.
          * Allow a final pass after work clears to erase its last footprint. */
         static int work_previously_drawn;
         int work_redraw=use->work_redraw && !use->foreground_transition && !use->camera_pan;
         int force_pass=use->ramp_redraw || use->lower_mask || work_redraw || work_previously_drawn || (use->camera_pan && !use->foreground_transition);
         work_previously_drawn=work_redraw;
-#endif /* DRC_ACTIONS */
         if(use->camera_pan)InterlockedIncrement64(&camera_pan_frames);
         if(force_pass)__atomic_store_n(&ramp_redraw_viewport,render_frame.viewport,__ATOMIC_RELEASE);
         original_render(renderer);

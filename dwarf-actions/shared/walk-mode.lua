@@ -1,6 +1,6 @@
 --@ module = true
 local standalone = reqscript('internal/dwarf-actions/renderer')
-local mode, prepared = 'actions', false
+local mode, prepared = nil, false
 local companion, looked_up
 
 local function walking_module()
@@ -11,7 +11,7 @@ local function walking_module()
     return companion
 end
 
-function current() return mode end
+function current() return mode or 'vanilla' end
 
 function can_switch()
     local walking = walking_module()
@@ -36,22 +36,30 @@ local function enable_actions(tick)
 end
 
 function acquire(tick)
+    if not mode then
+        local walking = walking_module()
+        mode = 'vanilla'
+        if walking and walking.ACTIONS_HANDOFF == 1 and
+            (walking.runtime.active or walking.get_status().preferred_enabled and walking.enable_step()) then
+            mode = 'walking'
+        end
+    end
     if mode == 'walking' then
         local walking = walking_module().runtime
         if walking.active then return walking.native, walking.generation end
-        -- Respect an explicit `dwarf-walking off` and resume Actions walking.
-        mode, prepared = 'actions', false
+        -- Respect an explicit `dwarf-walking off` for the rest of this map session.
+        mode, prepared = 'vanilla', false
     end
     local instance, why = enable_actions(tick)
     if not instance then return nil, why end
     standalone.update(tick)
-    return instance.native, nil, instance
+    return instance.native
 end
 
 function switch(tick)
     if not can_switch() then return false, 'A compatible Dwarf Walking is required.' end
     local walking = walking_module()
-    if mode == 'actions' then
+    if mode ~= 'walking' then
         standalone.stop()
         dfhack.dwarf_actions_owns_walking = nil
         prepared = false
@@ -73,14 +81,14 @@ function switch(tick)
             local resumed, resume_error = walking.enable_step()
             return false, resumed and start_error or start_error..' / '..tostring(resume_error)
         end
-        mode = 'actions'
+        mode = 'vanilla'
     end
     return true
 end
 
 function stop()
     standalone.stop()
-    mode, prepared = 'actions', false
+    mode, prepared = nil, false
     dfhack.dwarf_actions_owns_walking = nil
     companion, looked_up = nil, nil
 end

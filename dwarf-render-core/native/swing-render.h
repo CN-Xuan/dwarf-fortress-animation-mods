@@ -1,8 +1,8 @@
 /* SDL textures are owned by the render thread. Lua can stage pixels but does
  * not create, update or free a texture while SDL is using it. */
 #if DRC_ACTIONS /* profile */
-enum { SWING_CACHE_LIMIT=8, WALK_CACHE_LIMIT=24, SWING_FRAME_COUNT=24, SWING_W=96, SWING_H=80,
-       SWING_ATLAS_W=SWING_FRAME_COUNT*SWING_W, SWING_ATLAS_H=SWING_H*8, WALK_ATLAS_H=72 };
+enum { SWING_CACHE_LIMIT=8, SWING_FRAME_COUNT=24, SWING_W=96, SWING_H=80,
+       SWING_ATLAS_W=SWING_FRAME_COUNT*SWING_W, SWING_ATLAS_H=SWING_H*8 };
 #else /* DRC_ACTIONS */
 enum { SWING_CACHE_LIMIT=8, SWING_FRAME_COUNT=24, SWING_W=96, SWING_H=80,
        SWING_ATLAS_W=SWING_FRAME_COUNT*SWING_W, SWING_ATLAS_H=8*SWING_H, LEGACY_SWING_H=64 };
@@ -43,16 +43,10 @@ static uint16_t mirror_swing_coverage(uint16_t tiles) {
     return ((tiles&0x049)<<2) | (tiles&0x092) | ((tiles&0x124)>>2);
 }
 static SwingAtlas swing_cache[SWING_CACHE_LIMIT];
-#if DRC_ACTIONS /* profile */
-static SwingAtlas walk_cache[WALK_CACHE_LIMIT];
-static volatile LONG64 walk_draws,walk_last_id,walk_last_frame,walk_last_mirror;
-static volatile LONG64 walk_mesh_draws,walk_atlas_draws;
-static volatile LONG64 walk_last_x,walk_last_y,walk_last_tile;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 
 #if DRC_ACTIONS /* profile */
-static int stage_atlas(SwingAtlas *cache,int height,int32_t id,int32_t texpos,const char *file,size_t size) {
+static int stage_actions_swing(int32_t id,int32_t texpos,const char *file,size_t size) {
+    int height=SWING_ATLAS_H,frame_height=SWING_H;
 #else /* DRC_ACTIONS */
 static int stage_swing_atlas(int32_t id,int32_t texpos,const char *file,size_t size,int32_t victim) {
     int height=size==18+(size_t)SWING_ATLAS_W*LEGACY_SWING_H*4 ? LEGACY_SWING_H:SWING_ATLAS_H;
@@ -66,19 +60,12 @@ static int stage_swing_atlas(int32_t id,int32_t texpos,const char *file,size_t s
     if (!file || size!=sizeof(header)+(size_t)SWING_ATLAS_W*height*4 || memcmp(file,header,sizeof(header))) return 0;
 #endif /* DRC_ACTIONS */
     const uint8_t *source=(const uint8_t *)file+sizeof(header);
-#if DRC_ACTIONS /* profile */
-    int frame_height=cache==swing_cache?SWING_H:WALK_ATLAS_H;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     uint16_t coverage[8][SWING_FRAME_COUNT]={0};
     int left=SWING_W,top=frame_height,right=-1,bottom=-1;
     for(int y=0;y<height;++y) for(int x=0;x<SWING_ATLAS_W;++x) {
         if(!source[(y*SWING_ATLAS_W+x)*4+3]) continue;
         int px=x%SWING_W,py=y%frame_height;
-#if DRC_ACTIONS
-        if(cache==swing_cache)
-#endif
-            coverage[y/frame_height][x/SWING_W]|=1<<((py/SWING_TILE)*SWING_GRID+px/SWING_TILE);
+        coverage[y/frame_height][x/SWING_W]|=1<<((py/SWING_TILE)*SWING_GRID+px/SWING_TILE);
         if(px<left) left=px;
         if(px>right) right=px;
         if(py<top) top=py;
@@ -107,10 +94,9 @@ static int stage_swing_atlas(int32_t id,int32_t texpos,const char *file,size_t s
     }
     AcquireSRWLockExclusive(&swing_lock);
 #if DRC_ACTIONS /* profile */
-    SwingAtlas *entry=cache;
-    size_t limit=cache==walk_cache ? WALK_CACHE_LIMIT:SWING_CACHE_LIMIT;
-    for (size_t i=0;i<limit;++i) {
-        SwingAtlas *candidate=cache+i;
+    SwingAtlas *entry=swing_cache;
+    for (size_t i=0;i<SWING_CACHE_LIMIT;++i) {
+        SwingAtlas *candidate=swing_cache+i;
 #else /* DRC_ACTIONS */
     SwingAtlas *entry=NULL,*oldest=swing_cache,*replaced=NULL;
     for (size_t i=0;i<SWING_CACHE_LIMIT;++i) {
@@ -150,7 +136,7 @@ static int swing_bank(int direction,int mirrored) {
 }
 
 #if DRC_ACTIONS /* profile */
-static void *get_atlas_texture(SwingAtlas *cache,int height,void *renderer,int32_t id,int32_t texpos,SwingRect *bounds,
+static void *get_actions_swing(void *renderer,int32_t id,int32_t texpos,SwingRect *bounds,
                               int bank,int frame,uint16_t *coverage) {
 #else /* DRC_ACTIONS */
 static void *get_swing_texture(void *renderer,int32_t id,int32_t texpos,int targeted,SwingRect *bounds,
@@ -160,9 +146,8 @@ static void *get_swing_texture(void *renderer,int32_t id,int32_t texpos,int targ
     void *texture=NULL;
     AcquireSRWLockExclusive(&swing_lock);
 #if DRC_ACTIONS /* profile */
-    size_t limit=cache==walk_cache ? WALK_CACHE_LIMIT:SWING_CACHE_LIMIT;
-    for (size_t i=0;i<limit;++i) {
-        SwingAtlas *entry=cache+i;
+    for (size_t i=0;i<SWING_CACHE_LIMIT;++i) {
+        SwingAtlas *entry=swing_cache+i;
         if (!entry->serial || entry->id!=id || entry->texpos!=texpos) continue;
 #else /* DRC_ACTIONS */
     for (size_t i=0;i<SWING_CACHE_LIMIT;++i) {
@@ -176,8 +161,7 @@ static void *get_swing_texture(void *renderer,int32_t id,int32_t texpos,int targ
                 /* The TGA contains top-down BGRA bytes, ARGB8888 on Windows. */
 #if DRC_ACTIONS /* profile */
                 int packed_width=SWING_FRAME_COUNT*entry->bounds.w;
-                int frame_height=cache==swing_cache?SWING_H:WALK_ATLAS_H;
-                void *next=swing_create(renderer,UINT32_C(0x16362004),0,packed_width,entry->bounds.h*(height/frame_height));
+                void *next=swing_create(renderer,UINT32_C(0x16362004),0,packed_width,entry->bounds.h*(SWING_ATLAS_H/SWING_H));
                 if (next && !swing_blend(next,1) && !swing_upload(next,NULL,entry->pixels,packed_width*4))
 #else /* DRC_ACTIONS */
                 int width=SWING_FRAME_COUNT*entry->bounds.w;
@@ -208,14 +192,6 @@ static void clear_swing_atlases(void) {
         swing_cache[i].pixels=NULL;
         swing_cache[i].serial=0;
     }
-#if DRC_ACTIONS /* profile */
-    for (size_t i=0;i<WALK_CACHE_LIMIT;++i) {
-        free(walk_cache[i].pixels);
-        walk_cache[i].pixels=NULL;
-        walk_cache[i].serial=0;
-    }
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     /* Handles remain bounded and are reused on the render thread. */
     ReleaseSRWLockExclusive(&swing_lock);
 }

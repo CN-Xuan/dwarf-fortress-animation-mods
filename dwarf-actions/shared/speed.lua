@@ -105,7 +105,7 @@ local glyphs = {
     ['2']={14,17,1,2,4,8,31}, ['3']={30,1,1,14,1,1,30},
     ['5']={31,16,16,30,1,1,30}, ['.']={0,0,0,0,0,6,6},
     x={0,0,17,10,4,10,17},
-    A={14,17,17,31,17,17,17}, C={14,17,16,16,16,17,14}, T={31,4,4,4,4,4,4},
+    A={14,17,17,31,17,17,17}, D={30,17,17,17,17,17,30}, F={31,16,16,30,16,16,16},
     W={17,17,17,21,21,27,17}, L={16,16,16,16,16,16,31}, K={17,18,20,24,20,18,17},
 }
 
@@ -254,7 +254,7 @@ function Speed:onRenderFrame(dc, rect)
     if now-self.walk_hover_since<400 or rect.y1<3 then return end
     local mode, available = self:walk_mode()
     local text = 'Requires compatible Dwarf Walking'
-    if available then text = mode=='walking' and 'Switch to Actions walking' or 'Switch to Dwarf Walking' end
+    if available then text = mode=='walking' and 'Switch to vanilla movement' or 'Switch to Dwarf Walking' end
     local w = #text+4
     local x = math.max(0,math.min(rect.x2-w+1,dc.width-w))
     local y = rect.y1-3
@@ -274,7 +274,7 @@ function Speed:onRenderBody(dc)
         draw_button(dc,preset,preset.text,state)
     end
     local mode, available = self:walk_mode()
-    local label = mode == 'walking' and 'WALK' or 'ACT'
+    local label = mode == 'walking' and 'WALK' or 'DF'
     local state = not available and 'disabled' or (mouse_x and mouse_x>=walk.x and 'mode_hover' or 'mode')
     draw_button(dc,walk,label,state)
 end

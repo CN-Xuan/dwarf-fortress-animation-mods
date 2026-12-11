@@ -26,14 +26,12 @@ foreach($profile in $profiles){
     if($profile -eq 'Actions'){
         $project=$actions
         $internal=Join-Path $scripts 'internal/dwarf-actions'
-        $probe=& (Join-Path $project 'native/Build-Playtest.ps1') -Zig $compiler -DF5317 -OutputDirectory (Join-Path $output 'native/composition')
         $null=New-Item -ItemType Directory -Path $internal
         Copy-Item -LiteralPath (Join-Path $project 'shared/dwarf-actions.lua') -Destination $scripts
-        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','standalone/renderer.lua',
-                'scripts/internal/dwarf-actions/state.lua','bridge/motion.lua','bridge/swings.lua','bridge/workshops.lua')){
+        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','shared/combat.lua','standalone/renderer.lua')){
             Copy-Item -LiteralPath (Join-Path $project $file) -Destination $internal
         }
-        Copy-Item -LiteralPath (Join-Path $native 'dwarf-actions-renderer.dll'),$probe -Destination $internal
+        Copy-Item -LiteralPath (Join-Path $native 'dwarf-actions-renderer.dll') -Destination $internal
     }else{
         $project=$walking
         $internal=Join-Path $scripts 'internal/dwarf-step'

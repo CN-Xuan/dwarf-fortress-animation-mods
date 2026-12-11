@@ -1,17 +1,13 @@
 --@ module = true
 local overlay=require('plugins.overlay')
 local json=require('json')
-local core=reqscript('internal/dwarf-actions/state')
-local motion=reqscript('internal/dwarf-actions/motion')
-local workshops=reqscript('internal/dwarf-actions/workshops')
-local swings=reqscript('internal/dwarf-actions/swings')
+local eventful=require('plugins.eventful')
+local combat=reqscript('internal/dwarf-actions/combat')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.6.4'
+local VERSION='0.6.5'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
-local kinds={Dig='mine',FellTree='chop'}
-local site_checks={workshop=workshops.get_site,construction=workshops.get_construction_site,demolition=workshops.get_demolition_site}
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end
     if stop then pcall(stop) end
@@ -23,35 +19,25 @@ if dfhack.filesystem.exists(CONFIG) then
     local ok,p=pcall(json.decode_file,CONFIG)
     if ok and type(p)=='table' and type(p.enabled)=='boolean' then enabled=p.enabled end
 end
-runtime=runtime or {version=VERSION,enabled=enabled,state=core.new(),snapshot={},idle={},swing=swings.new(),
-    swing_candidates={},swing_poses={}}
+runtime=runtime or {version=VERSION,enabled=enabled,combat={},recent_combat={},hits={},dodges={}}
 function reset()
     if runtime.bridge then runtime.bridge.work_snapshot('') end
-    swings.stop(runtime.swing)
-    runtime.swing=swings.new()
-    runtime.swing_candidates={}
-    runtime.swing_poses={}
-    runtime.state=core.new()
-    runtime.snapshot={}
-    runtime.idle={}
+    runtime.combat={}
+    runtime.recent_combat={}
+    runtime.hits={}
+    runtime.dodges={}
     runtime.tick=nil
     runtime.last_publish=nil
     runtime.retry_renderer_at=nil
 end
 function stop()
     reset()
+    eventful.onUnitAttack['dwarf-actions']=nil
+    eventful.onReport['dwarf-actions']=nil
     runtime.bridge=nil
     runtime.walking_generation=nil
     runtime.waiting=nil
     walk_mode.stop()
-end
-local function work_activity(unit)
-    local working=false
-    for _,action in ipairs(unit.actions) do
-        if action.type==df.unit_action_type.Move then return false,true end
-        if action.type==df.unit_action_type.Job or action.type==df.unit_action_type.JobRecover then working=true end
-    end
-    return working,false
 end
 local function same_position(a,b)
     return a.x==b.x and a.y==b.y and a.z==b.z
@@ -62,77 +48,104 @@ local function eligible_dwarf(unit)
         and dfhack.units.isActive(unit) and dfhack.units.isCitizen(unit) and not dfhack.units.isDead(unit)
         and df.global.world.raws.creatures.all[unit.race].creature_id=='DWARF'
 end
-local function idle_posture(unit)
-    local flags=unit.flags1
-    if unit.job.current_job or flags.on_ground or flags.caged or flags.projectile
-        or flags.rider or flags.ridden or unit.flags2.swimming or unit.counters.unconscious~=0 then
-        return false
-    end
-    -- DF keeps unused action slots in the vector after a unit stops.
-    for _,action in ipairs(unit.actions) do
-        if action.type~=df.unit_action_type.None then return false end
-    end
-    return true
-end
 local function tile_visible(pos)
     local block=dfhack.maps.getTileBlock(pos)
     return block and not block.designation[pos.x%16][pos.y%16].hidden
 end
+local function queue_reaction(attack,defender,tick,miss)
+    if not defender or not dfhack.units.isActive(defender) or dfhack.units.isDead(defender)
+        or defender.flags1.on_ground or defender.flags1.caged or defender.flags1.projectile
+        or defender.flags1.rider or defender.flags1.ridden or defender.flags2.swimming
+        or combat.dodging(defender) or (runtime.dodges[defender.id] or -math.huge)>tick then return end
+    local previous=runtime.hits[defender.id]
+    if miss and previous and not previous.miss and combat.hit_pose(previous,tick) then return end
+    local hit=combat.reaction(attack,defender.pos,tick,miss)
+    if not hit then return end
+    runtime.hits[defender.id]=hit
+    if miss then runtime.misses_confirmed=(runtime.misses_confirmed or 0)+1
+    else runtime.hits_confirmed=(runtime.hits_confirmed or 0)+1 end
+end
+local function on_wound(attacker_id,defender_id,wound_id)
+    local attack=runtime.combat[attacker_id]
+    if not attack or attack.target~=defender_id or wound_id<0 then return end
+    attack.outcome='hit'
+    queue_reaction(attack,df.unit.find(defender_id),df.global.cur_year*403200+df.global.cur_year_tick,false)
+end
+local function has_report(unit,report_id)
+    for _,category in ipairs{df.unit_report_type.Combat,df.unit_report_type.Sparring,df.unit_report_type.Hunting} do
+        local ids=unit.reports.log[category]
+        for i=#ids-1,math.max(0,#ids-24),-1 do
+            if ids[i]==report_id then return true end
+        end
+    end
+    return false
+end
+local function on_combat_report(report_id)
+    if next(runtime.combat)==nil and next(runtime.recent_combat)==nil then return end
+    local report=df.report.find(report_id)
+    if not report or report.flags.continuation then return end
+    local tick=df.global.cur_year*403200+df.global.cur_year_tick
+    local report_tick=report.year*403200+report.time
+    if math.abs(tick-report_tick)>6 then return end
+    local outcome=combat.report_outcome(report)
+    if not outcome then return end
+    local matched,defender
+    for _,attacks in ipairs{runtime.combat,runtime.recent_combat} do
+        for _,attack in pairs(attacks) do
+            local contact=attack.strike_at or attack.recover_at
+            if contact and math.abs(report_tick-contact)<=5 then
+                local source,target=df.unit.find(attack.id),df.unit.find(attack.target)
+                if source and target and has_report(source,report_id) and has_report(target,report_id) then
+                    if matched then return end  -- The report does not identify which tracked attack resolved.
+                    matched,defender=attack,target
+                end
+            end
+        end
+    end
+    if not matched then return end
+    if outcome=='miss' then
+        if matched.outcome then return end
+        if defender.pos.x~=matched.target_x or defender.pos.y~=matched.target_y then return end
+        matched.outcome='miss'
+        queue_reaction(matched,defender,tick,true)
+    else
+        matched.outcome=outcome
+        local hit=runtime.hits[defender.id]
+        if hit and hit.miss then runtime.hits[defender.id]=nil end
+        if outcome=='dodge' then runtime.dodges[defender.id]=tick+14 end
+    end
+end
 local function capture(tick,vp,wx,wy,wz)
-    local samples,idle,candidates={},{},{}
-    local previous_idle=tick>= (runtime.tick or tick) and runtime.idle or {}
+    local fighting={}
     for _,u in ipairs(df.global.world.units.active) do
         local p=u.pos
         if p.z~=wz or p.x<=wx or p.y<=wy or p.x>=wx+vp.dim_x-1 or p.y>=wy+vp.dim_y-1 then goto continue end
-        local job=u.job.current_job
-        if not job then
-            if idle_posture(u) and eligible_dwarf(u) and tile_visible(p) then
-                local previous=previous_idle[u.id]
-                idle[u.id]=previous and same_position(p,previous) and previous or {x=p.x,y=p.y,z=p.z,since=tick}
-            end
-            goto continue
-        end
-        local kind=kinds[df.job_type[job.job_type]]
-        local site
-        if not kind then
-            for _,name in ipairs{'workshop','construction','demolition'} do
-                site=site_checks[name](job,p)
-                if site then kind=name;break end
-            end
-        end
-        if kind then
-            local eligible=eligible_dwarf(u)
-            local working,moving=work_activity(u)
-            local tool
-            if kind=='mine' or kind=='chop' then
-                local skill=kind=='mine' and df.job_skill.MINING or df.job_skill.AXE
-                for _,item in ipairs(u.inventory) do
-                    if item.mode==1 and item.item:getMeleeSkill()==skill then tool=item.item.id;break end
-                end
-            end
-            local visible=tile_visible(p)
-            if eligible and visible and tool then
-                local active=working and not moving and p.z==job.pos.z and
-                    math.abs(p.x-job.pos.x)<=1 and math.abs(p.y-job.pos.y)<=1
-                candidates[#candidates+1]={id=u.id,kind=kind,tool=tool,active=active}
-            end
-            samples[#samples+1]={id=u.id,job_id=job.id,kind=kind,pos={x=p.x,y=p.y,z=p.z},
-                target=site and {x=p.x,y=p.y,z=p.z} or {x=job.pos.x,y=job.pos.y,z=job.pos.z},eligible=eligible,
-                visible=visible,
-                working=working,moving=moving,tool_id=tool,worksite_id=site and site.id}
-        end
+        if combat.dodging(u) then runtime.dodges[u.id]=tick+14 end
+        if runtime.dodges[u.id] and tick<runtime.dodges[u.id] then goto continue end
+        local attack=combat.sample(u,runtime.combat[u.id],tick)
+        if attack and eligible_dwarf(u) and tile_visible(p) then fighting[u.id]=attack end
         ::continue::
     end
-    runtime.idle=idle
-    runtime.swing_candidates=candidates
-    runtime.snapshot=core.update(runtime.state,samples,tick,motion.periods,4);runtime.tick=tick
+    -- A new attack may replace the current action before eventful delivers the old report.
+    for id,old in pairs(runtime.combat) do
+        local contact=old.strike_at or old.recover_at
+        if contact and math.abs(tick-contact)<=5 and (not fighting[id] or fighting[id].action~=old.action) then
+            runtime.recent_combat[id]=old
+        end
+    end
+    for id,old in pairs(runtime.recent_combat) do
+        local contact=old.strike_at or old.recover_at
+        if tick-contact>12 or fighting[id] and fighting[id].action==old.action then runtime.recent_combat[id]=nil end
+    end
+    runtime.combat=fighting
+    runtime.tick=tick
 end
 local function draw()
     if not dfhack.isMapLoaded() or not dfhack.world.isFortressMode() then return end
     if not runtime.enabled then return end
     local tick=df.global.cur_year*403200+df.global.cur_year_tick
     if runtime.retry_renderer_at and dfhack.getTickCount()<runtime.retry_renderer_at then return end
-    local n,generation,standalone=walk_mode.acquire(tick)
+    local n,generation=walk_mode.acquire(tick)
     if not n then
         if runtime.bridge then reset();runtime.bridge=nil end
         runtime.waiting=generation
@@ -143,8 +156,14 @@ local function draw()
     runtime.bridge=n
     runtime.walking_generation=generation
     runtime.waiting=nil
-    runtime.renderer_mode=standalone and 'standalone' or 'shared'
-    local rows,swing_poses={},{}
+    runtime.renderer_mode=generation and 'shared' or 'standalone'
+    if not eventful.onUnitAttack['dwarf-actions'] then
+        eventful.onUnitAttack['dwarf-actions']=on_wound
+        eventful.enableEvent(eventful.eventType.UNIT_ATTACK,1)
+        eventful.onReport['dwarf-actions']=on_combat_report
+        eventful.enableEvent(eventful.eventType.REPORT,1)
+    end
+    local rows={}
     local wx,wy,wz=df.global.window_x,df.global.window_y,df.global.window_z
     local vp=df.global.gps.main_viewport
     if vp then
@@ -154,57 +173,73 @@ local function draw()
             runtime.sampled_view=view
         end
     end
-    swings.update(runtime.swing,n,runtime.swing_candidates,
-        standalone and standalone.walk_candidates,standalone and standalone.walk_warmup)
-    for _,a in ipairs(runtime.snapshot) do
-        local u=df.unit.find(a.id)
-        local check_site=site_checks[a.kind]
-        local site=check_site and u and check_site(u.job.current_job,u.pos)
-        local x,y=a.pos.x-wx,a.pos.y-wy
-        if vp and a.pos.z==wz and x>0 and y>0 and x<vp.dim_x-1 and y<vp.dim_y-1
-            and u and u.job.current_job and u.job.current_job.id==a.job_id
-            and (not check_site or site and site.id==a.worksite_id)
-            and u.pos.x==a.pos.x and u.pos.y==a.pos.y and u.pos.z==a.pos.z then
-            local working,moving=work_activity(u)
-            if moving or not (working or a.rest) then goto next_pose end
-            if a.kind=='mine' or a.kind=='chop' then
-                local atlas=swings.matching_atlas(runtime.swing,u,a.tool_id)
-                if atlas then
-                    local pose=motion.work_swing(runtime.swing_poses[a.id],a,tick,atlas)
-                    swing_poses[a.id]=pose
-                    rows[#rows+1]=('%d %d %d 0 s %d %d %d %d\n'):format(
-                        a.id,x,y,atlas,pose.frame,pose.facing,pose.direction)
-                end
-            else
-                local angle=motion.angle(a.kind,a.phase,a.facing)
-                rows[#rows+1]=('%d %d %d %.0f\n'):format(a.id,x,y,angle*1000)
+    local reacting={}
+    for id,until_tick in pairs(runtime.dodges) do
+        local unit=df.unit.find(id)
+        if not unit or tick>=until_tick then
+            runtime.dodges[id]=nil
+        else
+            local p=unit.pos
+            local x,y=p.x-wx,p.y-wy
+            if vp and p.z==wz and x>0 and y>0 and x<vp.dim_x-1 and y<vp.dim_y-1 then
+                if n.combat_dodge_passthrough then rows[#rows+1]=('%d %d %d 0 d\n'):format(id,x,y) end
+                reacting[id]=true
             end
         end
-        ::next_pose::
+    end
+    for id,hit in pairs(runtime.hits) do
+        local angle,dx,dy,tint=combat.hit_pose(hit,tick)
+        if not angle then
+            runtime.hits[id]=nil
+        elseif vp and hit.z==wz and not reacting[id] then
+            local x,y=hit.x-wx,hit.y-wy
+            local unit=df.unit.find(id)
+            if x>0 and y>0 and x<vp.dim_x-1 and y<vp.dim_y-1 and unit
+                and same_position(unit.pos,hit) and not dfhack.units.isDead(unit) and not unit.flags1.on_ground
+                and tile_visible(unit.pos) then
+                if n.combat_hit_pose then
+                    rows[#rows+1]=('%d %d %d %.0f h %.0f %.0f %.0f\n'):format(id,x,y,angle,dx,dy,tint)
+                    reacting[id]=true
+                elseif eligible_dwarf(unit) and math.abs(angle)>10 then
+                    -- Older Walking renderers can still show a lateral recoil.
+                    rows[#rows+1]=('%d %d %d %.0f\n'):format(id,x,y,angle)
+                    reacting[id]=true
+                end
+            end
+        end
     end
     if vp then
-        for id,actor in pairs(runtime.idle) do
-            local x,y=actor.x-wx,actor.y-wy
-            if actor.z==wz and x>0 and y>0 and x<vp.dim_x-1 and y<vp.dim_y-1 then
-                local unit=df.unit.find(id)
-                if unit and same_position(unit.pos,actor) and idle_posture(unit) then
-                    local expansion=motion.breathing(tick,id,actor.since)
-                    if expansion>0 then rows[#rows+1]=('%d %d %d 0 %d\n'):format(id,x,y,expansion) end
+        for id,a in pairs(runtime.combat) do
+            local unit=df.unit.find(id)
+            if not reacting[id] and unit and same_position(unit.pos,a) then
+                local x,y=a.x-wx,a.y-wy
+                local angle=combat.attack_angle(a)
+                local alpha,travel=0,0
+                if a.thrust then
+                    if n.combat_spear_fx then alpha,travel=combat.thrust_effect(a.phase) end
+                elseif n.combat_strike_fx then
+                    alpha=combat.strike_alpha(a.phase)
+                end
+                if a.thrust and alpha>0 then
+                    rows[#rows+1]=('%d %d %d %.0f a %d %d t %d\n'):format(id,x,y,angle,a.direction,alpha,travel)
+                elseif n.combat_facing or alpha>0 then
+                    rows[#rows+1]=('%d %d %d %.0f a %d %d\n'):format(id,x,y,angle,a.direction,alpha)
+                elseif math.abs(angle)>10 then
+                    rows[#rows+1]=('%d %d %d %.0f\n'):format(id,x,y,angle)
                 end
             end
         end
     end
-    runtime.swing_poses=swing_poses
     local data,now=table.concat(rows),dfhack.getTickCount()
     local last=runtime.last_publish
     if last and last.data==data and last.x==wx and last.y==wy and last.z==wz and now>=last.time
         and (#data==0 or now-last.time<150) then return end
-    assert(n.work_snapshot(data,wx,wy,wz),'Invalid work renderer snapshot')
+    assert(n.work_snapshot(data,wx,wy,wz),'Invalid combat renderer snapshot')
     runtime.last_publish={data=data,x=wx,y=wy,z=wz,time=now}
     runtime.publishes=(runtime.publishes or 0)+1
 end
 Whole=defclass(Whole,overlay.OverlayWidget)
-Whole.ATTRS{desc='Dwarf walking, work motions and idle breathing.',viewscreens='dwarfmode',default_enabled=true}
+Whole.ATTRS{desc='Dwarf combat animations.',viewscreens='dwarfmode',default_enabled=true}
 function Whole:onRenderFrame()
     local ok,err=pcall(draw)
     if not ok then
@@ -247,10 +282,12 @@ if args[1]=='on' or args[1]=='off' then
     end
     print('Dwarf Actions '..args[1])
 elseif not args[1] or args[1]=='status' then
-    local counts={mine=0,chop=0,workshop=0,construction=0,demolition=0}
-    for _,a in ipairs(runtime.snapshot) do counts[a.kind]=counts[a.kind]+1 end
-    print(json.encode{version=VERSION,enabled=runtime.enabled,actors=#runtime.snapshot,actor_kinds=counts,mining_hits=motion.mining_hits,mining_period_ticks=motion.periods.mine,
-        publishes=runtime.publishes,renderer=runtime.bridge and runtime.renderer_mode or nil,walk_mode=walk_mode.current(),waiting=runtime.waiting,error=runtime.error,
-        swing_appearances=runtime.swing.captured,swing_capture_error=runtime.swing.last_error,
+    local attackers=0
+    for _ in pairs(runtime.combat) do attackers=attackers+1 end
+    print(json.encode{version=VERSION,enabled=runtime.enabled,combat_attackers=attackers,
+        publishes=runtime.publishes,renderer=runtime.bridge and runtime.renderer_mode or nil,
+        walk_mode=walk_mode.current(),waiting=runtime.waiting,error=runtime.error,
+        combat_hits=runtime.hits_confirmed,
+        combat_misses=runtime.misses_confirmed,
         native=runtime.bridge and runtime.bridge.work_status() or nil})
 else print('dwarf-actions on | off | status') end

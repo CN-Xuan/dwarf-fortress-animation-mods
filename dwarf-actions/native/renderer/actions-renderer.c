@@ -1,5 +1,5 @@
 /* Dwarf Actions profile for the shared renderer. */
-#define RENDERER_VERSION "0.6.4"
+#define RENDERER_VERSION "0.6.5"
 #define DRC_ACTIONS 1
 #define DRC_VERSION RENDERER_VERSION
 #define DRC_LUA_OPEN luaopen_dwarf_actions_renderer

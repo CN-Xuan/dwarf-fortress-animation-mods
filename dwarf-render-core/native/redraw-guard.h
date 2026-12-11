@@ -59,11 +59,18 @@ static int dirty_build_set(OwnedDirtySet *out,const uint8_t *bits,int w,int h) {
 static void dirty_mark_draw(uint8_t *bits,int w,int h,const Draw *d,int ox,int oy,int tile) {
     if(!draw_transformed(d))return;
     const FRect rect=posed_rect(d);
+    const FPoint pivot=posed_pivot(d);
     double a=d->angle*(3.14159265358979323846/180),cs=cos(a),sn=sin(a);
-    double px=rect.x+d->pivot.x,py=rect.y+d->pivot.y,minx=1e30,miny=1e30,maxx=-1e30,maxy=-1e30;
+    double px=rect.x+pivot.x,py=rect.y+pivot.y,minx=1e30,miny=1e30,maxx=-1e30,maxy=-1e30;
     for(int i=0;i<4;++i){double x=rect.x+(i&1?rect.w:0)-px,y=rect.y+(i&2?rect.h:0)-py;
         double rx=px+x*cs-y*sn,ry=py+x*sn+y*cs;
         minx=fmin(minx,rx);maxx=fmax(maxx,rx);miny=fmin(miny,ry);maxy=fmax(maxy,ry);}
+    if(d->strike_alpha){
+        FPoint center=strike_center(d);
+        double pad=d->rect.w*.55;
+        minx=fmin(minx,center.x-pad);maxx=fmax(maxx,center.x+pad);
+        miny=fmin(miny,center.y-pad);maxy=fmax(maxy,center.y+pad);
+    }
     int x0=(int)floor((minx-ox-1)/tile),x1=(int)floor((maxx-ox+1)/tile);
     int y0=(int)floor((miny-oy-1)/tile),y1=(int)floor((maxy-oy+1)/tile);
     if(x0<0)x0=0;if(y0<0)y0=0;if(x1>=w)x1=w-1;if(y1>=h)y1=h-1;
@@ -152,9 +159,6 @@ static void draw_all_wrapper(void *renderer,const void *vector,const void *cover
         for(size_t i=0;i<context.count;++i){dirty_mark_draw(current,w,h,&context.draws[i],ox,oy,tile);
             if(proxies[i].layer<3)dirty_mark_draw(main_bits,w,h,&context.draws[i],ox,oy,tile);
             int upper=context.draws[i].swing_center || (proxies[i].layer>=3 && proxies[i].layer<6);
-#if DRC_ACTIONS
-            upper|=context.draws[i].atlas_center;
-#endif
             if(upper)
                 dirty_mark_draw(upper_bits,w,h,&context.draws[i],ox,oy,tile);}
         for(size_t i=0;i<n;++i)main_all[i]|=current[i];

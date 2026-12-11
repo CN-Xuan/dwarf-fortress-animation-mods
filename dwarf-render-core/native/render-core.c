@@ -44,10 +44,6 @@
 #define TICK_RVA 0x47478
 #define TICK_CALL_RVA 0x1cd34
 #define TICK_EXPORT "?getTickCount@Process@DFHack@@QEAAIXZ"
-#if DRC_ACTIONS /* profile */
-#define MAX_WALK_STEP_MS 900
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 #define SUPPORTED_SHA256 "bb277c07f8c61168cfc0ecd8bb031925f016dc1df6f994f54baa24dfabe34f5a"
 #define RAMP_MOTION_FLAG UINT64_C(0x4000000000000000)
 #define STAIR_MOTION_FLAG UINT64_C(0x2000000000000000)
@@ -56,10 +52,6 @@
 #define STAIR_MOTION_KIND (RECOVERED_MOTION_FLAG | STAIR_MOTION_FLAG)
 #define RAMP_MOTION_KIND (RECOVERED_MOTION_FLAG | RAMP_MOTION_FLAG)
 #define STATIONARY_POSE_FLAG UINT64_C(0x1000000000000000)
-#if DRC_ACTIONS /* profile */
-#define PLANTED_WALK_FLAG UINT64_C(0x0800000000000000)
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 #define RAMP_REDRAW_GATE_RVA 0x1cfc4
 #define RAMP_REDRAW_RESUME_RVA 0x1d026
 
@@ -74,14 +66,7 @@ typedef void (*RenderFn)(void *);
 typedef unsigned char (*ReadableFn)(void *);
 typedef uint32_t (*TickFn)(void *);
 enum CreatureGait { DWARF_GAIT, HUMANOID_GAIT, QUADRUPED_GAIT };
-#if DRC_ACTIONS /* profile */
-typedef struct {
-    int32_t id,x,y,side,retarget_ok,gait,lean_percent,floor_dx,floor_dy,floor_serial,stair_direction;
-    int32_t walk_age,walk_duration,walk_held;
-} Unit;
-#else /* DRC_ACTIONS */
 typedef struct { int32_t id,x,y,side,retarget_ok,gait,lean_percent,floor_dx,floor_dy,floor_serial,stair_direction; } Unit;
-#endif /* DRC_ACTIONS */
 typedef struct { uint32_t real,visual,remainder,duration; int anchored; } VisualClock;
 typedef struct Snapshot {
     size_t count;
@@ -89,10 +74,6 @@ typedef struct Snapshot {
     const void *viewport;
     const void *const *viewport_slot;
     size_t floor_step_count;
-#if DRC_ACTIONS /* profile */
-    uint64_t walk_deadline;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     int floor_view_valid;
     int32_t view_x,view_y,view_z;
     unsigned lower_mask,depth;
@@ -112,23 +93,20 @@ typedef struct {
     double angle; int32_t id; int mirrored, eligible,side,gait;
     unsigned depth,bubble,work;
     int32_t breath_permille;
+    int hit,hit_tint;
+    float hit_x,hit_y;
+    int strike_alpha,strike_direction,strike_thrust,strike_travel,strike_seen;
+    int attack_direction,attack_turn;
+    float attack_y;
     void *swing_texture;
     int swing_frame,swing_mirror,swing_center,swing_direction,swing_bank,swing_banks,swing_result,swing_blocked;
     uint16_t swing_visible;
     int swing_clipped;
     size_t swing_anchor;
     SwingRect swing_bounds;
-#if DRC_ACTIONS /* profile */
-    void *atlas_texture;
-    int atlas_frame,atlas_mirror,atlas_center;
-    int walk_mesh,walk_chained,walk_held;
-    SwingRect atlas_bounds;
-    float progress,lift,walk_phase; uint64_t movement_id;
-#else /* DRC_ACTIONS */
     float progress,lift; uint64_t movement_id;
-#endif /* DRC_ACTIONS */
 } Draw;
-typedef struct Context { void *renderer; Draw *draws; Draw **index; size_t count; struct Context *previous; } Context;
+typedef struct Context { void *renderer; Draw *draws; Draw **index; size_t count; struct Context *previous; int has_strikes; } Context;
 typedef struct PreparedStage {Context *context;void *renderer;const void *viewport;const Proxy *proxies;size_t count;struct PreparedStage *previous;} PreparedStage;
 static __thread PreparedStage *prepared_stage;
 typedef struct {
@@ -171,7 +149,7 @@ static volatile LONG64 late_readiness_calls,late_empty_frames_skipped;
 static volatile LONG restart_required,module_pinned;
 /* Protected by control_lock. Prepared trampolines remain pinned across handoffs. */
 static int hooks_attached;
-static double max_angle=10.0;
+static double max_angle=DRC_ACTIONS ? 0.0 : 10.0;
 static char error_text[256];
 static StageFn original_stage;
 static ProxyFn original_proxy;
@@ -232,9 +210,12 @@ static uint32_t tick_wrapper(void *process) {
      * imported call is redirected; DFHack and Lua still read the real clock. */
     uint32_t real=original_tick(process);
     int active=InterlockedCompareExchange(&enabled,0,0) && render_bindings_ready();
-    AcquireSRWLockExclusive(&clock_lock);
-    uint32_t result=advance_clock(&visual_clock,real,active);
-    ReleaseSRWLockExclusive(&clock_lock);
+    uint32_t result=real;
+    if (!DRC_ACTIONS) {
+        AcquireSRWLockExclusive(&clock_lock);
+        result=advance_clock(&visual_clock,real,active);
+        ReleaseSRWLockExclusive(&clock_lock);
+    }
     InterlockedIncrement64(&clock_calls);
     InterlockedExchange64(&last_clock_real,real); InterlockedExchange64(&last_clock_virtual,result);
     return result;
@@ -294,10 +275,6 @@ static Snapshot *parse_snapshot(const char *text,size_t length) {
     if (count>MAX_SNAPSHOT) return NULL;
     Snapshot *next=calloc(1,sizeof(*next)+count*sizeof(Unit));
     if (!next) return NULL;
-#if DRC_ACTIONS /* profile */
-    next->timestamp=GetTickCount64();
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     const char *p=text,*end=text+length;
     while (p<end) {
         const char *line_end=memchr(p,'\n',(size_t)(end-p));
@@ -312,20 +289,7 @@ static Snapshot *parse_snapshot(const char *text,size_t length) {
         if (p<finish) {
             if (*p++!=' ' || !parse_integer(&p,finish,&u.retarget_ok)) goto invalid;
         }
-#if DRC_ACTIONS /* profile */
-        if (finish-p>=3 && !memcmp(p," w ",3)) {
-            p+=3;
-            if (!parse_integer(&p,finish,&u.walk_age) || p==finish || *p++!=' ' ||
-                !parse_integer(&p,finish,&u.walk_duration) || u.walk_age<0 || u.walk_age>=u.walk_duration ||
-                u.walk_duration>MAX_WALK_STEP_MS) goto invalid;
-            if(p<finish && (*p++!=' ' || !parse_integer(&p,finish,&u.walk_held) || u.walk_held<0 || u.walk_held>3))
-                goto invalid;
-            uint64_t deadline=next->timestamp+u.walk_duration-u.walk_age;
-            if(deadline>next->walk_deadline)next->walk_deadline=deadline;
-        } else if (p<finish) {
-#else /* DRC_ACTIONS */
         if (p<finish) {
-#endif /* DRC_ACTIONS */
             if (*p++!=' ' || !parse_integer(&p,finish,&u.gait)) goto invalid;
             if (u.gait==DWARF_GAIT) {
                 int32_t *floor_fields[]={&u.lean_percent,&u.floor_dx,&u.floor_dy,&u.floor_serial};
@@ -351,28 +315,16 @@ static Snapshot *parse_snapshot(const char *text,size_t length) {
     qsort(next->units,next->count,sizeof(Unit),unit_id_compare);
     for (size_t i=1;i<next->count;++i) if (next->units[i-1].id==next->units[i].id) goto invalid;
     qsort(next->units,next->count,sizeof(Unit),unit_position_compare);
-#if DRC_ACTIONS /* profile */
-    return next;
-#else /* DRC_ACTIONS */
     next->timestamp=GetTickCount64(); return next;
-#endif /* DRC_ACTIONS */
 invalid:
     free(next); return NULL;
 }
 #include "swing-render.h"
 #include "work-poses.h"
 static const WorkPose *matching_stationary_pose(int32_t,int,int);
+static const WorkPose *matching_hit(int32_t,int,int);
+static int matching_dodge(int,int);
 static uint16_t swing_visible_tiles(int32_t,int,int,uint16_t);
-#if DRC_ACTIONS /* profile */
-static int walking_space_clear(int32_t,const Proxy *);
-static int observed_walk_phase(const Snapshot *,const Unit *,int,int,uint64_t,float *);
-static uint64_t walking_frame_time(void);
-static int stride_frame(float progress,int side) {
-    int frame=(int)(progress*(SWING_FRAME_COUNT/2));
-    return frame+(side<0 ? SWING_FRAME_COUNT/2 : 0);
-}
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
 
 static void free_snapshot(Snapshot *s){
     if(!s)return;
@@ -434,15 +386,11 @@ static float quadruped_lift(float progress,int tile,double strength) {
 }
 static FRect posed_rect(const Draw *d) {
     FRect rect=d->rect;
+    rect.x+=d->hit_x;
+    rect.y+=d->hit_y+d->attack_y;
+    if(d->attack_turn)rect.x+=2*d->pivot.x-rect.w;
     SwingRect bounds=d->swing_bounds;
     int mirror=d->swing_mirror,is_atlas=d->swing_center;
-#if DRC_ACTIONS /* profile */
-    if (d->atlas_center) {
-        bounds=d->atlas_bounds;
-        mirror=d->atlas_mirror;
-        is_atlas=1;
-    }
-#endif /* DRC_ACTIONS */
     if (is_atlas) {
         int x=mirror ? SWING_W-bounds.x-bounds.w : bounds.x;
         return (FRect){rect.x+(x-32)*rect.w/32,rect.y+(bounds.y-32)*rect.h/32,
@@ -451,19 +399,15 @@ static FRect posed_rect(const Draw *d) {
     rect.y-=d->lift;
     return rect;
 }
+static FPoint posed_pivot(const Draw *d) {
+    return (FPoint){d->attack_turn ? d->rect.w-d->pivot.x:d->pivot.x,d->pivot.y};
+}
 #include "breathing-render.h"
-#if DRC_ACTIONS /* profile */
-#include "walking-mesh.h"
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
+#include "strike-effects.h"
 
 static int draw_transformed(const Draw *d) {
-#if DRC_ACTIONS /* profile */
-    /* The walking mesh stays inside the coverage of the original tile. */
-    if (d->eligible && d->atlas_center) return 1;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
-    return d->eligible && (fabs(d->angle)>0.01 || d->lift>0.01f || d->breath_permille>0 || d->swing_center);
+    return d->eligible && (d->strike_alpha || d->hit || fabs(d->angle)>0.01 ||
+        d->attack_turn || fabsf(d->attack_y)>0.01f || d->lift>0.01f || d->breath_permille>0 || d->swing_center);
 }
 static int center_compare(const void *a,const void *b) {
     const Proxy *x=*(const Proxy *const *)a,*y=*(const Proxy *const *)b;
@@ -504,10 +448,6 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
     for (size_t i=0;i<count;++i) if (proxies[i].layer==1 && valid_proxy(&proxies[i])) centers[center_count++]=&proxies[i];
     qsort(centers,center_count,sizeof(*centers),center_compare);
     ctx->count=count;
-#if DRC_ACTIONS /* profile */
-    uint64_t now=walking_frame_time();
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     for (size_t i=0;i<count;++i) {
         const Proxy *p=&proxies[i]; Draw *d=&ctx->draws[i];
         if (!valid_proxy(p)) continue;
@@ -518,18 +458,13 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
         else if (!anchor_offsets(p->layer,&ax,&ay)) continue;
         int anchor_x=p->tx+ax,anchor_y=p->ty+ay;
         const Proxy *center=find_center(centers,center_count,anchor_x,anchor_y,p->movement_id);
-        if(!center || !resolve_visual_unit(s,center->texpos,anchor_x,anchor_y,&u) ||
-           (bubble && u.gait!=QUADRUPED_GAIT))continue;
+        if(!center || matching_dodge(anchor_x,anchor_y))continue;
         int stationary_pose=(center->movement_id&STATIONARY_POSE_FLAG)!=0;
-#if DRC_ACTIONS /* profile */
-        int planted_walk=(center->movement_id&PLANTED_WALK_FLAG)!=0;
-        float walk_phase=center->progress;
-        int observed_walk=u.gait==DWARF_GAIT && !stationary_pose && !(center->movement_id&(RAMP_MOTION_FLAG|STAIR_MOTION_FLAG)) &&
-            observed_walk_phase(s,&u,anchor_x,anchor_y,now,&walk_phase);
-        if(planted_walk && (!observed_walk || bubble || center->progress!=1 ||
-           center->movement_id!=(PLANTED_WALK_FLAG|(uint32_t)u.id)))continue;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
+        const WorkPose *hit=stationary_pose && !s->depth && !bubble ?
+            matching_hit(center->texpos,anchor_x,anchor_y):NULL;
+        if(hit)u=(Unit){.id=hit->id,.gait=HUMANOID_GAIT};
+        else if(!resolve_visual_unit(s,center->texpos,anchor_x,anchor_y,&u) ||
+                (bubble && u.gait!=QUADRUPED_GAIT))continue;
         const WorkPose *pose=NULL;
         if (stationary_pose) {
             if (s->depth || bubble || center->movement_id!=(STATIONARY_POSE_FLAG|(uint32_t)u.id) ||
@@ -537,31 +472,49 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
             pose=matching_stationary_pose(u.id,anchor_x,anchor_y);
             if (!pose) continue;
         }
-#if DRC_ACTIONS /* profile */
-        float span=fmaxf(fabsf(center->sx-center->tx),fabsf(center->sy-center->ty));
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
         if (!near_float(center->progress,p->progress) ||
             !near_float(center->sx,p->sx+ax) || !near_float(center->sy,p->sy+ay) ||
-#if DRC_ACTIONS /* profile */
-            span>(u.retarget_ok ? 4.01f:1.01f) ||
-            (stationary_pose || planted_walk)!=(near_float(center->sx,center->tx) && near_float(center->sy,center->ty))) continue;
-#else /* DRC_ACTIONS */
             fabsf(center->sx-center->tx)>(u.retarget_ok ? 4.01f:1.01f) ||
             fabsf(center->sy-center->ty)>(u.retarget_ok ? 4.01f:1.01f) ||
             stationary_pose!=(near_float(center->sx,center->tx) && near_float(center->sy,center->ty))) continue;
-#endif /* DRC_ACTIONS */
         FRect center_rect=proxy_rect(center,ox,oy,tile);
         /* Every creature fragment rotates around the same MOVING center foot.
          * A fragment-local bottom pivot would tear tall/wide sprites apart. */
         d->pivot=(FPoint){center_rect.x+tile*0.5f-d->rect.x,
                           center_rect.y+tile-d->rect.y};
         d->gait=u.gait;d->depth=s->depth;d->bubble=bubble;d->side=u.side;
-        if (pose) {
-            if (pose->breath_permille && breathing_intersects(d)) d->breath_permille=pose->breath_permille;
+        if (hit) {
+            d->hit=1;
+            d->hit_tint=hit->hit_tint;
+            d->hit_x=hit->hit_x*tile/1000.0f;
+            d->hit_y=hit->hit_y*tile/1000.0f;
+            d->angle=hit->millidegrees/1000.0;
+            d->swing_anchor=(size_t)(center-proxies);
+        } else if (pose) {
+            if(pose->hit)continue;
+            if (!DRC_ACTIONS && pose->breath_permille && breathing_intersects(d)) d->breath_permille=pose->breath_permille;
             d->work=pose->breath_permille==0;
             d->angle=pose->millidegrees/1000.0;
-            if (pose->swing_texpos==center->texpos && pose->swing_texpos>0 && !center->mirror_shift) {
+            if(pose->attack_direction){
+                const int direction=pose->attack_direction;
+                const FPoint axis=strike_axis(direction);
+                d->attack_direction=direction;
+                d->attack_turn=axis.x!=0 && (axis.x>0)!=center->mirrored;
+                /* Side-view art only has horizontal facing. Keep its facing for
+                 * north/south, and make the lunge follow the vertical axis. */
+                float reach=(direction>0 ? pose->millidegrees:-pose->millidegrees)*tile/120000.0f;
+                d->attack_y=reach*axis.y;
+                if(axis.x==0)d->angle=0;
+                d->swing_anchor=(size_t)(center-proxies);
+            }
+            if(p==center && pose->strike_alpha && strike_effects_available()){
+                d->strike_alpha=pose->strike_alpha;
+                d->strike_direction=pose->attack_direction;
+                d->strike_thrust=pose->strike_thrust;
+                d->strike_travel=pose->strike_travel;
+                ctx->has_strikes=1;
+            }
+            if (!DRC_ACTIONS && pose->swing_texpos==center->texpos && pose->swing_texpos>0 && !center->mirror_shift) {
                 uint16_t coverage=0;
                 d->swing_frame=pose->swing_frame;
                 d->swing_mirror=pose->swing_facing ? pose->swing_facing>0:center->mirrored;
@@ -569,7 +522,7 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
 #if DRC_ACTIONS /* profile */
                 d->swing_banks=8;
                 d->swing_bank=swing_bank(d->swing_direction,d->swing_mirror);
-                d->swing_texture=get_atlas_texture(swing_cache,SWING_ATLAS_H,ctx->renderer,u.id,
+                d->swing_texture=get_actions_swing(ctx->renderer,u.id,
                     center->texpos,&d->swing_bounds,d->swing_bank,d->swing_frame,&coverage);
 #else /* DRC_ACTIONS */
                 d->swing_banks=pose->targeted ? 8:1;
@@ -589,30 +542,11 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
                 }
             }
         }
-        else if (u.gait==QUADRUPED_GAIT) d->lift=quadruped_lift(center->progress,tile,degrees);
-        else {
+        else if (!DRC_ACTIONS && u.gait==QUADRUPED_GAIT) d->lift=quadruped_lift(center->progress,tile,degrees);
+        else if (!DRC_ACTIONS) {
             double amount=u.lean_percent ? degrees*u.lean_percent/100.0 : degrees;
             if((center->movement_id&MOTION_KIND_MASK)==STAIR_MOTION_KIND) amount*=0.55;
             d->angle=walking_angle(s,center,&u,amount,&d->side);
-#if DRC_ACTIONS /* profile */
-            if(!s->depth && u.gait==DWARF_GAIT && (observed_walk || center->progress<1)) {
-                if(!center->mirror_shift && !(center->movement_id&(RAMP_MOTION_FLAG|STAIR_MOTION_FLAG)) &&
-                   walking_space_clear(u.id,center))
-                    d->atlas_texture=get_atlas_texture(walk_cache,WALK_ATLAS_H,ctx->renderer,u.id,
-                        center->texpos,&d->atlas_bounds,0,0,NULL);
-                if(observed_walk)d->side=u.side;
-                d->walk_phase=walk_phase;
-                d->walk_held=u.walk_held;
-                d->walk_chained=span>1.01f;
-                d->atlas_frame=stride_frame(walk_phase,d->side);
-                d->atlas_mirror=center->mirrored;
-                if(d->atlas_texture) {
-                    d->atlas_center=p->layer==1;
-                    d->angle=0;
-                } else d->walk_mesh=p==center;
-            }
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
         }
         d->id=u.id; d->progress=center->progress; d->movement_id=center->movement_id; d->eligible=1;
     }
@@ -621,8 +555,17 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
     qsort(ctx->index,count,sizeof(*ctx->index),draw_index_compare);
     for(size_t i=0;i<count;++i) {
         Draw *part=ctx->draws+i;
-        if(part->swing_texture && match_draw(ctx,ctx->renderer,part->texture,NULL,&part->rect,part->mirrored)!=part)
+        if((part->swing_texture || part->hit || part->attack_direction) &&
+           match_draw(ctx,ctx->renderer,part->texture,NULL,&part->rect,part->mirrored)!=part)
             ctx->draws[part->swing_anchor].swing_blocked=1;
+    }
+    for(size_t i=0;i<count;++i){
+        Draw *part=ctx->draws+i;
+        if(part->attack_direction && ctx->draws[part->swing_anchor].swing_blocked){
+            part->attack_turn=part->attack_direction=part->strike_alpha=0;
+            part->attack_y=0;
+            part->angle=0;
+        }
     }
     return 1;
 }
@@ -684,54 +627,34 @@ static int try_breathing(void *renderer,void *texture,const Draw *draw,int mirro
     InterlockedIncrement64(&breath_draws);
     return 1;
 }
-#if DRC_ACTIONS /* profile */
-enum { WALK_TRACE_LIMIT=4096 };
-typedef struct { int32_t id; uint32_t mesh,atlas,planted,chained,phases; } WalkTrace;
-static SRWLOCK walk_trace_lock=SRWLOCK_INIT;
-static volatile LONG walk_tracing;
-static WalkTrace walk_trace_slots[WALK_TRACE_LIMIT];
-
-static void trace_walk(const Draw *draw,int mesh) {
-    size_t slot=(uint32_t)draw->id*UINT32_C(2654435761)&(WALK_TRACE_LIMIT-1);
-    AcquireSRWLockExclusive(&walk_trace_lock);
-    for(size_t i=0;walk_tracing && i<WALK_TRACE_LIMIT;++i,slot=(slot+1)&(WALK_TRACE_LIMIT-1)) {
-        WalkTrace *trace=walk_trace_slots+slot;
-        if(trace->id!=draw->id && (trace->mesh || trace->atlas))continue;
-        trace->id=draw->id;
-        if(mesh)++trace->mesh;else ++trace->atlas;
-        if(draw->movement_id&PLANTED_WALK_FLAG)++trace->planted;
-        if(draw->walk_chained)++trace->chained;
-        trace->phases|=UINT32_C(1)<<draw->atlas_frame;
-        break;
+static volatile LONG64 hit_draws,hit_flash_draws,hit_last_id,dodge_passthrough;
+static int try_hit(Context *ctx,void *texture,const Draw *d,int mirror) {
+    if(!d->hit || ctx->draws[d->swing_anchor].swing_blocked)return 0;
+    FRect rect=posed_rect(d);
+    VertexColor color;
+    int drawn=0;
+    if(d->hit_tint && texture_vertex_color(texture,&color)){
+        color.g=(uint8_t)(color.g*(255-d->hit_tint)/255);
+        color.b=(uint8_t)(color.b*(255-d->hit_tint)/255);
+        double radians=d->angle*(3.14159265358979323846/180.0);
+        float cs=(float)cos(radians),sn=(float)sin(radians);
+        TextureVertex vertices[4];
+        const int triangles[]={0,1,2,1,3,2};
+        for(int i=0;i<4;++i){
+            float x=(i&1 ? rect.w:0)-d->pivot.x,y=(i&2 ? rect.h:0)-d->pivot.y;
+            vertices[i]=(TextureVertex){{rect.x+d->pivot.x+x*cs-y*sn,rect.y+d->pivot.y+x*sn+y*cs},
+                color,{(float)((i&1)!=mirror),(float)(i>>1)}};
+        }
+        drawn=render_texture_geometry(ctx->renderer,texture,vertices,4,triangles,6)==0;
+        if(drawn && d==ctx->draws+d->swing_anchor)InterlockedIncrement64(&hit_flash_draws);
     }
-    ReleaseSRWLockExclusive(&walk_trace_lock);
+    if(!drawn)drawn=original_copy_ex(ctx->renderer,texture,NULL,&rect,d->angle,&d->pivot,mirror)==0;
+    if(drawn && d==ctx->draws+d->swing_anchor){
+        InterlockedExchange64(&hit_last_id,d->id);
+        InterlockedIncrement64(&hit_draws);
+    }
+    return drawn;
 }
-static void record_walk(const Draw *draw,int mesh) {
-    InterlockedExchange64(&walk_last_id,draw->id);
-    InterlockedExchange64(&walk_last_frame,draw->atlas_frame);
-    InterlockedExchange64(&walk_last_mirror,draw->atlas_mirror);
-    InterlockedExchange64(&walk_last_x,llroundf(draw->rect.x));
-    InterlockedExchange64(&walk_last_y,llroundf(draw->rect.y));
-    InterlockedExchange64(&walk_last_tile,llroundf(draw->rect.w));
-    InterlockedIncrement64(mesh ? &walk_mesh_draws:&walk_atlas_draws);
-    InterlockedIncrement64(&walk_draws);
-    if(InterlockedCompareExchange(&walk_tracing,0,0))trace_walk(draw,mesh);
-}
-static int try_walk_mesh(void *renderer,void *texture,const Draw *draw,int mirror) {
-    if(!draw->walk_mesh || !draw_walking_mesh(renderer,texture,draw,mirror))return 0;
-    record_walk(draw,1);
-    return 1;
-}
-static int try_walk_atlas(void *renderer,const Draw *draw) {
-    if (!draw->atlas_texture) return 0;
-    if (!draw->atlas_center) return 1;
-    SwingRect src={draw->atlas_frame*draw->atlas_bounds.w,0,draw->atlas_bounds.w,draw->atlas_bounds.h};
-    FRect dest=posed_rect(draw);
-    if (original_copy_ex(renderer,draw->atlas_texture,&src,&dest,0,NULL,draw->atlas_mirror)!=0) return 0;
-    record_walk(draw,0);
-    return 1;
-}
-#endif /* DRC_ACTIONS */
 
 /* Submit the surviving pieces together so a failed replacement can replay
  * every original fragment. Source coordinates stay pixel-aligned after flips. */
@@ -791,16 +714,30 @@ static int try_swing_fragment(Context *ctx,Draw *part) {
     if(!center->swing_result) center->swing_result=try_swing(ctx->renderer,center)?1:-1;
     return center->swing_result>0;
 }
+static volatile LONG64 combat_turn_draws,combat_turn_last_id,combat_turn_last_direction;
+static int draw_combat_attack(Context *ctx,void *texture,const Draw *d,int mirror) {
+    const FRect rect=posed_rect(d);
+    const FPoint pivot=posed_pivot(d);
+    int result=original_copy_ex(ctx->renderer,texture,NULL,&rect,d->angle,&pivot,mirror ^ d->attack_turn);
+    if(!result){
+        if(fabs(d->angle)>0.01)record_rotation(d);
+        if(d->attack_turn && d==ctx->draws+d->swing_anchor){
+            InterlockedExchange64(&combat_turn_last_id,d->id);
+            InterlockedExchange64(&combat_turn_last_direction,d->attack_direction);
+            InterlockedIncrement64(&combat_turn_draws);
+        }
+    }
+    return result;
+}
 static int copy_wrapper(void *r,void *t,const void *src,const FRect *dest) {
     InterlockedIncrement64(&draws_count);
     if (InterlockedCompareExchange(&enabled,0,0)) {
         Draw *d=match_draw(current_context,r,t,src,dest,0);
-        if (d && try_swing_fragment(current_context,d)) return 0;
-#if DRC_ACTIONS /* profile */
-        if (d && try_walk_atlas(r,d)) return 0;
-        if (d && try_walk_mesh(r,t,d,0)) return 0;
-#endif /* DRC_ACTIONS */
-        if (d && try_breathing(r,t,d,0)) return 0;
+        if (d && d->strike_alpha) d->strike_seen=1;
+        if (d && d->attack_direction && draw_transformed(d)) return draw_combat_attack(current_context,t,d,0);
+        if (d && try_hit(current_context,t,d,0)) return 0;
+        if (!DRC_ACTIONS && d && try_swing_fragment(current_context,d)) return 0;
+        if (!DRC_ACTIONS && d && try_breathing(r,t,d,0)) return 0;
         if (d && d->lift>0.01f) {
             FRect lifted=posed_rect(d);
             record_hop(d);
@@ -815,12 +752,11 @@ static int copy_ex_wrapper(void *r,void *t,const void *src,const FRect *dest,dou
     InterlockedIncrement64(&draws_count);
     if (InterlockedCompareExchange(&enabled,0,0) && angle==0.0 && !pivot && (flip==0 || flip==1)) {
         Draw *d=match_draw(current_context,r,t,src,dest,flip==1);
-        if (d && try_swing_fragment(current_context,d)) return 0;
-#if DRC_ACTIONS /* profile */
-        if (d && try_walk_atlas(r,d)) return 0;
-        if (d && try_walk_mesh(r,t,d,flip==1)) return 0;
-#endif /* DRC_ACTIONS */
-        if (d && try_breathing(r,t,d,flip==1)) return 0;
+        if (d && d->strike_alpha) d->strike_seen=1;
+        if (d && d->attack_direction && draw_transformed(d)) return draw_combat_attack(current_context,t,d,flip);
+        if (d && try_hit(current_context,t,d,flip)) return 0;
+        if (!DRC_ACTIONS && d && try_swing_fragment(current_context,d)) return 0;
+        if (!DRC_ACTIONS && d && try_breathing(r,t,d,flip==1)) return 0;
         if (d && d->lift>0.01f) {
             FRect lifted=posed_rect(d);
             record_hop(d);
@@ -1062,8 +998,12 @@ static void stage_wrapper(void *renderer,void *vp,const void *vector,const void 
     }
     /* An invalid inner context must never inherit its caller's metadata. */
     if (!ready) current_context=NULL;
-    else for(size_t i=0;i<current_context->count;++i) current_context->draws[i].swing_result=0;
+    else for(size_t i=0;i<current_context->count;++i) {
+        current_context->draws[i].swing_result=0;
+        current_context->draws[i].strike_seen=0;
+    }
     original_stage(renderer,vp,vector,coverage);
+    if(ready && current_context->has_strikes)draw_strike_effects(current_context);
     if (ready && !borrowed) end_context(&ctx); else current_context=outside;
 }
 static void proxy_wrapper(void *renderer,const void *proxy) {
@@ -1167,6 +1107,12 @@ static int verify_module(HMODULE module) {
     dirty_set_color=(SetColorFn)GetProcAddress(copy_owner,"SDL_SetRenderDrawColor");
     if(!executable((void *)dirty_fill_rect) || !executable((void *)dirty_get_color) || !executable((void *)dirty_set_color))return 0;
     render_texture_geometry=(TextureGeometryFn)GetProcAddress(copy_owner,"SDL_RenderGeometry");
+    get_draw_blend=(GetDrawBlendFn)GetProcAddress(copy_owner,"SDL_GetRenderDrawBlendMode");
+    set_draw_blend=(SetDrawBlendFn)GetProcAddress(copy_owner,"SDL_SetRenderDrawBlendMode");
+    if(!executable((void *)get_draw_blend) || !executable((void *)set_draw_blend)){
+        get_draw_blend=NULL;
+        set_draw_blend=NULL;
+    }
     get_texture_color=(TextureColorFn)GetProcAddress(copy_owner,"SDL_GetTextureColorMod");
     get_texture_alpha=(TextureAlphaFn)GetProcAddress(copy_owner,"SDL_GetTextureAlphaMod");
     if (!executable((void *)render_texture_geometry) || !executable((void *)get_texture_color) ||
@@ -1494,7 +1440,8 @@ static int work_status(lua_State *s) {
     uint64_t now=GetTickCount64();
     const WorkSnapshot *fresh=work_data && now-work_data->timestamp<=SNAPSHOT_TTL_MS ? work_data:NULL;
     size_t breath_count=fresh ? fresh->breath_count:0;
-    size_t count=fresh ? fresh->count-breath_count:0;
+    size_t dodge_count=fresh ? fresh->dodge_count:0;
+    size_t count=fresh ? fresh->count-breath_count-dodge_count:0;
     ReleaseSRWLockShared(&snapshot_lock);
     L.createtable(s,0,12);
     intfield(s,"poses",count);
@@ -1507,58 +1454,26 @@ static int work_status(lua_State *s) {
     intfield(s,"breathing_last_permille",InterlockedCompareExchange64(&breath_last_permille,0,0));
     intfield(s,"breathing_failed_draws",InterlockedCompareExchange64(&breath_failed_draws,0,0));
     intfield(s,"swing_draws",InterlockedCompareExchange64(&swing_draws,0,0));
+    intfield(s,"hit_draws",InterlockedCompareExchange64(&hit_draws,0,0));
+    intfield(s,"hit_flash_draws",InterlockedCompareExchange64(&hit_flash_draws,0,0));
+    intfield(s,"dodge_passthrough",InterlockedCompareExchange64(&dodge_passthrough,0,0));
+    intfield(s,"strike_fx_draws",InterlockedCompareExchange64(&strike_fx_draws,0,0));
+    intfield(s,"thrust_fx_draws",InterlockedCompareExchange64(&thrust_fx_draws,0,0));
+    intfield(s,"thrust_fx_last_id",InterlockedCompareExchange64(&thrust_fx_last_id,0,0));
+    intfield(s,"combat_turn_draws",InterlockedCompareExchange64(&combat_turn_draws,0,0));
+    intfield(s,"combat_turn_last_id",InterlockedCompareExchange64(&combat_turn_last_id,0,0));
+    intfield(s,"combat_turn_last_direction",InterlockedCompareExchange64(&combat_turn_last_direction,0,0));
+    intfield(s,"strike_fx_last_id",InterlockedCompareExchange64(&strike_fx_last_id,0,0));
+    intfield(s,"hit_last_id",InterlockedCompareExchange64(&hit_last_id,0,0));
     intfield(s,"swing_clipped_draws",InterlockedCompareExchange64(&swing_clipped_draws,0,0));
     intfield(s,"swing_last_id",InterlockedCompareExchange64(&swing_last_id,0,0));
     intfield(s,"swing_last_frame",InterlockedCompareExchange64(&swing_last_frame,0,0));
     intfield(s,"swing_last_direction",InterlockedCompareExchange64(&swing_last_direction,0,0));
     intfield(s,"swing_last_mirror",InterlockedCompareExchange64(&swing_last_mirror,0,0));
     intfield(s,"swing_turn_draws",InterlockedCompareExchange64(&swing_turn_draws,0,0));
-#if DRC_ACTIONS /* profile */
-    intfield(s,"walk_draws",InterlockedCompareExchange64(&walk_draws,0,0));
-    intfield(s,"walk_mesh_draws",InterlockedCompareExchange64(&walk_mesh_draws,0,0));
-    intfield(s,"walk_atlas_draws",InterlockedCompareExchange64(&walk_atlas_draws,0,0));
-    intfield(s,"walk_last_id",InterlockedCompareExchange64(&walk_last_id,0,0));
-    intfield(s,"walk_last_frame",InterlockedCompareExchange64(&walk_last_frame,0,0));
-    intfield(s,"walk_last_mirror",InterlockedCompareExchange64(&walk_last_mirror,0,0));
-    intfield(s,"walk_last_x",InterlockedCompareExchange64(&walk_last_x,0,0));
-    intfield(s,"walk_last_y",InterlockedCompareExchange64(&walk_last_y,0,0));
-    intfield(s,"walk_last_tile",InterlockedCompareExchange64(&walk_last_tile,0,0));
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     return 1;
 }
-#if DRC_ACTIONS /* profile */
-static int walk_trace(lua_State *s) {
-    if(L.gettop(s)) {
-        int trace=L.toboolean(s,1);
-        AcquireSRWLockExclusive(&walk_trace_lock);
-        if(trace)memset(walk_trace_slots,0,sizeof(walk_trace_slots));
-        InterlockedExchange(&walk_tracing,trace);
-        ReleaseSRWLockExclusive(&walk_trace_lock);
-        return 0;
-    }
-    WalkTrace *traces=malloc(sizeof(walk_trace_slots));
-    if(!traces)return 0;
-    AcquireSRWLockShared(&walk_trace_lock);
-    memcpy(traces,walk_trace_slots,sizeof(walk_trace_slots));
-    ReleaseSRWLockShared(&walk_trace_lock);
-    L.createtable(s,0,0);
-    for(size_t i=0;i<WALK_TRACE_LIMIT;++i) {
-        WalkTrace trace=traces[i];
-        if(!trace.mesh && !trace.atlas)continue;
-        char key[16];snprintf(key,sizeof(key),"%ld",(long)trace.id);
-        L.createtable(s,0,5);
-        intfield(s,"mesh",trace.mesh);intfield(s,"atlas",trace.atlas);
-        intfield(s,"planted",trace.planted);intfield(s,"chained",trace.chained);intfield(s,"phases",trace.phases);
-        L.setfield(s,-2,key);
-    }
-    free(traces);
-    return 1;
-}
-static int lua_stage_atlas(lua_State *s,SwingAtlas *cache,int height) {
-#else /* DRC_ACTIONS */
 static int swing_atlas(lua_State *s) {
-#endif /* DRC_ACTIONS */
     int valid_id=0,valid_texpos=0;
     double id=L.tonumberx(s,1,&valid_id),texpos=L.tonumberx(s,2,&valid_texpos);
     size_t length=0;
@@ -1579,7 +1494,7 @@ static int swing_atlas(lua_State *s) {
 #endif /* DRC_ACTIONS */
         AcquireSRWLockExclusive(&snapshot_lock);
 #if DRC_ACTIONS /* profile */
-        ok=stage_atlas(cache,height,(int32_t)id,(int32_t)texpos,data,length);
+        ok=stage_actions_swing((int32_t)id,(int32_t)texpos,data,length);
 #else /* DRC_ACTIONS */
         ok=stage_swing_atlas((int32_t)id,(int32_t)texpos,data,length,(int32_t)victim);
 #endif /* DRC_ACTIONS */
@@ -1587,25 +1502,7 @@ static int swing_atlas(lua_State *s) {
     }
     L.pushboolean(s,ok);
     return 1;
-#if DRC_ACTIONS /* profile */
-}
-static int swing_atlas(lua_State *s) { return lua_stage_atlas(s,swing_cache,SWING_ATLAS_H); }
-static int walk_atlas(lua_State *s) { return lua_stage_atlas(s,walk_cache,WALK_ATLAS_H); }
-static int forget_walk_atlas(lua_State *s) {
-    int valid=0;
-    double id=L.tonumberx(s,1,&valid);
-    if(!valid || id<0 || id>INT32_MAX || id!=trunc(id)) return 0;
-    AcquireSRWLockExclusive(&swing_lock);
-    for(size_t i=0;i<WALK_CACHE_LIMIT;++i) if(walk_cache[i].serial && walk_cache[i].id==(int32_t)id) {
-        free(walk_cache[i].pixels);
-        walk_cache[i].pixels=NULL;
-        walk_cache[i].serial=0;
-        break;
-    }
-    ReleaseSRWLockExclusive(&swing_lock);
-    return 0;
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
+
 }
 static int set_angle(lua_State *s) {
     int numeric=0; double angle=L.tonumberx(s,1,&numeric);
@@ -1777,7 +1674,7 @@ static int status(lua_State *s) {
     strfield(s,"copy_slot_state",slot_name(a)); strfield(s,"copy_ex_slot_state",slot_name(b));
     strfield(s,"clock_slot_state",slot_name(c)); boolfield(s,"animation_timing",1);
     boolfield(s,"clock_bound",bound_slot(c)); boolfield(s,"timing_healthy",healthy && bound_slot(c));
-    intfield(s,"duration_ms",duration);
+    intfield(s,"duration_ms",DRC_ACTIONS ? 100 : duration);
     intfield(s,"clock_calls",InterlockedCompareExchange64(&clock_calls,0,0));
     intfield(s,"last_clock_real",InterlockedCompareExchange64(&last_clock_real,0,0));
     intfield(s,"last_clock_virtual",InterlockedCompareExchange64(&last_clock_virtual,0,0));
@@ -1925,7 +1822,7 @@ static int engine_self_test(int *checks) {
             .texture=(void *)123,.texpos=100,.movement_id=1};
         Context c={0};
         CHECK(prepare_draws(&c,&p,1,0,0,32,scaled,10) && c.draws[0].eligible &&
-            fabs(c.draws[0].angle+5.7)<0.0001);
+            fabs(c.draws[0].angle+(DRC_ACTIONS ? 0 : 5.7))<0.0001);
         free_draws(&c);
     }
     free(scaled);
@@ -2023,7 +1920,8 @@ static int engine_self_test(int *checks) {
     CHECK(prepare_draws(&c,p,9,17,31,32,s,10));
     for (int i=0;i<6;++i) {
         Draw *d=&c.draws[i];
-        CHECK(d->eligible && d->id==42 && d->angle>9.9 && near_float(d->rect.x+d->pivot.x,337) && near_float(d->rect.y+d->pivot.y,703));
+        CHECK(d->eligible && d->id==42 && (DRC_ACTIONS ? d->angle==0 : d->angle>9.9) &&
+            near_float(d->rect.x+d->pivot.x,337) && near_float(d->rect.y+d->pivot.y,703));
         CHECK(match_draw(&c,(void *)3,p[i].texture,NULL,&d->rect,0)==d);
     }
     for (int i=6;i<9;++i) CHECK(!c.draws[i].eligible);
@@ -2046,7 +1944,7 @@ static int engine_self_test(int *checks) {
     CHECK(!c.draws[0].eligible && c.draws[1].eligible); free_draws(&c);
     p[0].movement_id=123; p[0].mirrored=1; p[0].mirror_shift=1;
     CHECK(prepare_draws(&c,p,9,17,31,32,s,10));
-    CHECK(c.draws[0].eligible && near_float(c.draws[0].rect.x+c.draws[0].pivot.x,337) && c.draws[0].angle>0);
+    CHECK(c.draws[0].eligible && near_float(c.draws[0].rect.x+c.draws[0].pivot.x,337) && (DRC_ACTIONS ? c.draws[0].angle==0 : c.draws[0].angle>0));
     free_draws(&c);
     p[0].progress=NAN; CHECK(!valid_proxy(&p[0]));
     p[0].progress=0.5f; p[0].mirrored=2; CHECK(!valid_proxy(&p[0]));
@@ -2122,31 +2020,23 @@ __declspec(dllexport) int DRC_LUA_OPEN(lua_State *s) {
     FUNCTION(designation_trace);
 #endif
     FUNCTION(work_snapshot); FUNCTION(work_status);
-    FUNCTION(swing_atlas);
-#if DRC_ACTIONS /* profile */
-    FUNCTION(walk_atlas); FUNCTION(forget_walk_atlas);
-    FUNCTION(walk_trace);
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     intfield(s,"work_snapshot_version",1);
-#if DRC_ACTIONS /* profile */
-    intfield(s,"idle_breathing",2);
-    intfield(s,"walk_cache_limit",WALK_CACHE_LIMIT);
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
-    boolfield(s,"targeted_swings",1);
-#if DRC_ACTIONS /* profile */
-#else /* DRC_ACTIONS */
-    boolfield(s,"swing_replace",1);
-#endif /* DRC_ACTIONS */
-    intfield(s,"targeted_directions",8);
-    boolfield(s,"work_facing",1);
-#if DRC_ACTIONS /* profile */
-    boolfield(s,"walk_cadence",1);
-    boolfield(s,"walk_torso",1);
-#else /* DRC_ACTIONS */
-    intfield(s,"idle_breathing",2);
-#endif /* DRC_ACTIONS */
+    boolfield(s,"combat_hit_pose",1);
+    boolfield(s,"combat_strike_fx",1);
+    boolfield(s,"combat_spear_fx",1);
+    boolfield(s,"combat_facing",1);
+    boolfield(s,"combat_dodge_passthrough",1);
+    if (DRC_ACTIONS) {
+        boolfield(s,"stationary_actions",1);
+    } else {
+        /* Older Actions builds can still send work and idle poses to Walking. */
+        FUNCTION(swing_atlas);
+        boolfield(s,"targeted_swings",1);
+        boolfield(s,"swing_replace",1);
+        intfield(s,"targeted_directions",8);
+        boolfield(s,"work_facing",1);
+        intfield(s,"idle_breathing",2);
+    }
 
 #ifdef DS_FACING_SCAN_DIAGNOSTIC
     FUNCTION(set_facing_scan_optimization);
@@ -2186,15 +2076,26 @@ static int scope_fixture(void) {
     uint8_t *renderer=calloc(1,0x188);
     Proxy *proxies=calloc(MAX_PROXIES+1,sizeof(*proxies));
     Snapshot *s=parse_snapshot("42 10 20 1\n",11);
-    if (!renderer || !proxies || !s) { free(renderer); free(proxies); free(s); return 1; }
+    const char row[]="42 10 20 10000\n";
+    WorkSnapshot *work=parse_work_snapshot(row,sizeof(row)-1);
+    Snapshot *actors=parse_snapshot("42 10 20 1\n",11);
+    FrameUse use={0};
+    if (!renderer || !proxies || !s || !work || !actors) {
+        free(renderer); free(proxies); free(s); free(work); free(actors); return 1;
+    }
     *(void **)(renderer+0x108)=(void *)3; *(int32_t *)(renderer+0x184)=128;
-    for (size_t i=0;i<MAX_PROXIES+1;++i) proxies[i]=(Proxy){.layer=1,.sx=9,.sy=20,.tx=10,.ty=20,
-        .progress=0.5f,.texture=(void *)123,.movement_id=1};
+    for (size_t i=0;i<MAX_PROXIES+1;++i) proxies[i]=(Proxy){.layer=1,.sx=10,.sy=20,.tx=10,.ty=20,
+        .progress=1,.texture=(void *)123,.movement_id=STATIONARY_POSE_FLAG|42};
     uintptr_t vector[]={(uintptr_t)proxies,(uintptr_t)(proxies+1),(uintptr_t)(proxies+MAX_PROXIES+1)};
     void *copy_value=(void *)copy_wrapper,*copy_ex_value=(void *)copy_ex_wrapper,*tick_value=(void *)tick_wrapper;
     copy_slot=&copy_value; copy_ex_slot=&copy_ex_value; tick_slot=&tick_value;original_tick=mock_tick;
     original_copy=mock_copy; original_copy_ex=mock_copy_ex; original_proxy=mock_proxy; original_stage=mock_stage;
     snapshot_data=s; s->viewport=&main_viewport_fixture; InterlockedExchange(&enabled,1);
+    work_data=work;actor_data=actors;current_frame_use=&use;
+    s->floor_view_valid=1;
+    s->view_x=work->x=render_frame.key.x;
+    s->view_y=work->y=render_frame.key.y;
+    s->view_z=work->z=render_frame.key.z;
     mock_rotations=mock_copies=0;
     stage_wrapper(renderer,&main_viewport_fixture,vector,NULL);
     if (mock_rotations!=1 || mock_copies || current_context) ++failures;
@@ -2223,7 +2124,8 @@ static int scope_fixture(void) {
     stage_wrapper(renderer,&lower_viewport_fixture,vector,NULL);
     if (mock_rotations!=1 || mock_copies || current_context) ++failures;
     InterlockedExchange(&enabled,0); snapshot_data=NULL; copy_slot=copy_ex_slot=tick_slot=NULL;
-    free(renderer); free(proxies); free(s);
+    work_data=NULL; actor_data=NULL; current_frame_use=NULL;
+    free(renderer); free(proxies); free(s); free(work); free(actors);
     printf("viewport scope fixture: 8 scenarios; failures=%d\n",failures);
     return failures;
 }
@@ -2234,8 +2136,8 @@ static int clock_fixture(void) {
     original_copy=mock_copy;original_copy_ex=mock_copy_ex;original_tick=mock_tick;
     visual_clock=(VisualClock){.duration=200};InterlockedExchange(&enabled,1);
     if(tick_wrapper(&real)!=1000)++failures;
-    real=1200;if(tick_wrapper(&real)!=1100)++failures;
-    change_clock_duration(&visual_clock,300);real=1500;if(tick_wrapper(&real)!=1200)++failures;
+    real=1200;if(tick_wrapper(&real)!=(DRC_ACTIONS ? 1200 : 1100))++failures;
+    change_clock_duration(&visual_clock,300);real=1500;if(tick_wrapper(&real)!=(DRC_ACTIONS ? 1500 : 1200))++failures;
     InterlockedExchange(&enabled,0);real=2000;if(tick_wrapper(&real)!=2000)++failures;
     InterlockedExchange(&enabled,1);real=2100;if(tick_wrapper(&real)!=2100)++failures;
     copy_value=(void *)mock_copy;real=2200;
@@ -2334,10 +2236,6 @@ int main(void) {
     failures+=movement_continuity_tests();
     failures+=facing_scan_tests();
     failures+=work_pose_tests();
-#if DRC_ACTIONS /* profile */
-    failures+=walking_mesh_tests();
-#else /* DRC_ACTIONS */
-#endif /* DRC_ACTIONS */
     return failures ? 1:0;
 }
 #endif
