@@ -77,9 +77,9 @@ static int work_pose_tests(void) {
         const FPoint full_center=strike_center(&draw);
         const FPoint final_tip=points[4].position;
         WORK_CHECK((final_tip.x-initial_tip.x)*axis.x+(final_tip.y-initial_tip.y)*axis.y>48*.30f);
-        for(int i=0;i<12;++i){
+        for(int i=0;i<24;++i){
             float dx=points[i].position.x-full_center.x,dy=points[i].position.y-full_center.y;
-            WORK_CHECK(fabsf(axis.x*dy-axis.y*dx)<48*.075f &&
+            WORK_CHECK(fabsf(axis.x*dy-axis.y*dx)<48*.135f &&
                 fabsf(dx)<=48*.55f && fabsf(dy)<=48*.55f && points[i].color.a<=240);
         }
     }

@@ -143,6 +143,9 @@ function thrust_effect(phase)
     local alpha
     if phase<.50 then alpha=161+85*(phase-.45)/.05
     elseif phase<=.55 then alpha=246
-    else alpha=246*(.69-phase)/.14 end
+    else
+        local remaining=(.69-phase)/.14
+        alpha=246*remaining*remaining
+    end
     return math.floor(alpha+.5),math.floor(travel*1000+.5)
 end

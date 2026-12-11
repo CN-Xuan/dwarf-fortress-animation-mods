@@ -64,20 +64,25 @@ static void thrust_mesh(const Draw *draw,TextureVertex *vertices) {
     const float travel=draw->strike_travel/1000.0f;
     const float tail=-.23f-.14f*travel;
     const float tip=.31f+.15f*travel;
-    /* The two layers share one spine. The thin white point leads, and the
-     * wider translucent edge fades behind it along the very same line. */
+    /* A bright leading point, a warm trail, and two shorter wake strokes. */
+    const FPoint shapes[][4]={
+        {{tail,0},{.06f,-.080f},{.06f,.080f},{tip,0}},
+        {{tail*.73f,0},{.17f,-.029f},{.17f,.029f},{tip,0}},
+        {{tail,-.13f},{-.05f,-.107f},{-.07f,-.087f},{.12f,-.074f}},
+        {{tail*.85f,.12f},{-.10f,.083f},{-.11f,.101f},{.07f,.066f}},
+    };
+    const uint8_t colors[][3]={{255,179,84},{255,251,232},{255,207,131},{255,221,164}};
+    const uint8_t opacity[][4]={{0,132,132,20},{0,255,255,204},{0,178,178,0},{0,142,142,0}};
     const uint8_t indices[]={0,1,2,1,3,2};
-    for(int layer=0;layer<2;++layer){
-        const float width=layer ? .034f : .073f;
-        const FPoint points[]={{tail,0},{.095f,-width},{.095f,width},{tip,0}};
-        const uint8_t opacity[]={0,layer ? 255:132,layer ? 255:132,layer ? 221:77};
+    for(int layer=0;layer<4;++layer){
         for(int j=0;j<6;++j){
             const int i=indices[j];
-            const float u=points[i].x,v=points[i].y;
+            const float u=shapes[layer][i].x,v=shapes[layer][i].y;
             vertices[layer*6+j]=(TextureVertex){
                 {center.x+(u*axis.x-v*axis.y)*draw->rect.w,
                  center.y+(u*axis.y+v*axis.x)*draw->rect.h},
-                {255,248,226,(uint8_t)(draw->strike_alpha*opacity[i]/255)},{0,0}};
+                {colors[layer][0],colors[layer][1],colors[layer][2],
+                 (uint8_t)(draw->strike_alpha*opacity[layer][i]/255)},{0,0}};
         }
     }
 }
@@ -90,10 +95,9 @@ static void draw_strike_effects(Context *ctx) {
         const Draw *draw=&ctx->draws[i];
         if(!draw->strike_seen || draw->swing_blocked)continue;
         TextureVertex vertices[24];
-        int count=24;
-        if(draw->strike_thrust){thrust_mesh(draw,vertices);count=12;}
+        if(draw->strike_thrust)thrust_mesh(draw,vertices);
         else strike_mesh(draw,vertices);
-        if(render_texture_geometry(ctx->renderer,NULL,vertices,count,NULL,0)==0){
+        if(render_texture_geometry(ctx->renderer,NULL,vertices,24,NULL,0)==0){
             InterlockedIncrement64(&strike_fx_draws);
             InterlockedExchange64(&strike_fx_last_id,draw->id);
             if(draw->strike_thrust){
