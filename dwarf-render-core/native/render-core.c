@@ -95,7 +95,7 @@ typedef struct {
     int32_t breath_permille;
     int hit,hit_tint;
     float hit_x,hit_y;
-    int strike_alpha,strike_direction,strike_thrust,strike_travel,strike_seen;
+    int strike_alpha,strike_direction,strike_kind,strike_travel,strike_seen;
     int attack_direction,attack_turn;
     float attack_y;
     void *swing_texture;
@@ -322,7 +322,7 @@ invalid:
 #include "swing-render.h"
 #include "work-poses.h"
 static const WorkPose *matching_stationary_pose(int32_t,int,int);
-static const WorkPose *matching_hit(int32_t,int,int);
+static const WorkPose *matching_combat_pose(int32_t,int,int);
 static int matching_dodge(int,int);
 static uint16_t swing_visible_tiles(int32_t,int,int,uint16_t);
 
@@ -460,9 +460,9 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
         const Proxy *center=find_center(centers,center_count,anchor_x,anchor_y,p->movement_id);
         if(!center || matching_dodge(anchor_x,anchor_y))continue;
         int stationary_pose=(center->movement_id&STATIONARY_POSE_FLAG)!=0;
-        const WorkPose *hit=stationary_pose && !s->depth && !bubble ?
-            matching_hit(center->texpos,anchor_x,anchor_y):NULL;
-        if(hit)u=(Unit){.id=hit->id,.gait=HUMANOID_GAIT};
+        const WorkPose *combat_pose=stationary_pose && !s->depth && !bubble ?
+            matching_combat_pose(center->texpos,anchor_x,anchor_y):NULL;
+        if(combat_pose)u=(Unit){.id=combat_pose->id,.gait=HUMANOID_GAIT};
         else if(!resolve_visual_unit(s,center->texpos,anchor_x,anchor_y,&u) ||
                 (bubble && u.gait!=QUADRUPED_GAIT))continue;
         const WorkPose *pose=NULL;
@@ -483,6 +483,7 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
         d->pivot=(FPoint){center_rect.x+tile*0.5f-d->rect.x,
                           center_rect.y+tile-d->rect.y};
         d->gait=u.gait;d->depth=s->depth;d->bubble=bubble;d->side=u.side;
+        const WorkPose *hit=combat_pose && combat_pose->hit ? combat_pose:NULL;
         if (hit) {
             d->hit=1;
             d->hit_tint=hit->hit_tint;
@@ -510,7 +511,7 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
             if(p==center && pose->strike_alpha && strike_effects_available()){
                 d->strike_alpha=pose->strike_alpha;
                 d->strike_direction=pose->attack_direction;
-                d->strike_thrust=pose->strike_thrust;
+                d->strike_kind=pose->strike_kind;
                 d->strike_travel=pose->strike_travel;
                 ctx->has_strikes=1;
             }
@@ -1458,6 +1459,12 @@ static int work_status(lua_State *s) {
     intfield(s,"hit_flash_draws",InterlockedCompareExchange64(&hit_flash_draws,0,0));
     intfield(s,"dodge_passthrough",InterlockedCompareExchange64(&dodge_passthrough,0,0));
     intfield(s,"strike_fx_draws",InterlockedCompareExchange64(&strike_fx_draws,0,0));
+    intfield(s,"slash_fx_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_SLASH],0,0));
+    intfield(s,"slash_fx_last_id",InterlockedCompareExchange64(&strike_kind_last_id[STRIKE_SLASH],0,0));
+    intfield(s,"impact_fx_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_IMPACT],0,0));
+    intfield(s,"impact_fx_last_id",InterlockedCompareExchange64(&strike_kind_last_id[STRIKE_IMPACT],0,0));
+    intfield(s,"lash_fx_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_LASH],0,0));
+    intfield(s,"lash_fx_last_id",InterlockedCompareExchange64(&strike_kind_last_id[STRIKE_LASH],0,0));
     intfield(s,"thrust_fx_draws",InterlockedCompareExchange64(&thrust_fx_draws,0,0));
     intfield(s,"thrust_fx_last_id",InterlockedCompareExchange64(&thrust_fx_last_id,0,0));
     intfield(s,"combat_turn_draws",InterlockedCompareExchange64(&combat_turn_draws,0,0));
@@ -2024,6 +2031,7 @@ __declspec(dllexport) int DRC_LUA_OPEN(lua_State *s) {
     boolfield(s,"combat_hit_pose",1);
     boolfield(s,"combat_strike_fx",1);
     boolfield(s,"combat_spear_fx",1);
+    boolfield(s,"combat_attack_variants",1);
     boolfield(s,"combat_facing",1);
     boolfield(s,"combat_dodge_passthrough",1);
     if (DRC_ACTIONS) {

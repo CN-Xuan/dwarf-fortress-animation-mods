@@ -2,14 +2,25 @@
 local wind_ticks,return_ticks=21,16
 local hit_ticks=16
 
-local function held_combat_skill(unit,item_id)
+local function held_item(unit,item_id)
     for _,entry in ipairs(unit.inventory) do
-        if entry.mode==df.inv_item_role_type.Weapon and entry.item.id==item_id then
-            local skill=entry.item:getMeleeSkill()
-            if skill==df.job_skill.AXE or skill==df.job_skill.SWORD or skill==df.job_skill.SPEAR then return skill end
-            return
-        end
+        if entry.mode==df.inv_item_role_type.Weapon and entry.item.id==item_id then return entry.item end
     end
+end
+
+local function attack_kind(item,index)
+    if item:getType()==df.item_type.SHIELD then return 'impact' end
+    if not (df.item_weaponst:is_instance(item) or df.item_toolst:is_instance(item)) then return end
+    local attacks=item.subtype and item.subtype.attacks
+    local raw=attacks and index>=0 and index<#attacks and attacks[index]
+    if not raw then return end
+    local verb=raw.verb_2nd:lower()
+    if verb=='lash' or verb=='whip' then return 'lash' end
+    if verb=='stab' or verb=='thrust' or verb=='pierce' then return 'thrust' end
+    if verb=='hack' or verb=='slash' or verb=='slice' or verb=='cut' then return 'slash' end
+    if verb=='bash' or verb=='slap' then return 'impact' end
+    if not raw.edged then return 'impact' end
+    return raw.penetration>=raw.contact*8 and 'thrust' or 'slash'
 end
 
 local function target_direction(pos,target)
@@ -35,7 +46,7 @@ local function finish_strike(unit,previous,tick)
     if pos.x~=previous.x or pos.y~=previous.y or pos.z~=previous.z then return end
     local recover_at=previous.recover_at or previous.strike_at
     if not recover_at or tick<recover_at or tick>=recover_at+return_ticks then return end
-    if not held_combat_skill(unit,previous.tool) then return end
+    if not held_item(unit,previous.tool) then return end
     previous.recover_at=recover_at
     previous.phase=.5+.5*(tick-recover_at)/return_ticks
     previous.tick=tick
@@ -57,8 +68,9 @@ function sample(unit,previous,tick)
     if not target or target.pos.z~=pos.z or math.abs(target.pos.x-pos.x)>1 or math.abs(target.pos.y-pos.y)>1 then return end
     local direction=target_direction(pos,target.pos)
     if direction==0 then return end
-    local skill=held_combat_skill(unit,data.attack_item_id)
-    if not skill then return end
+    local item=held_item(unit,data.attack_item_id)
+    local kind=item and attack_kind(item,data.attack_id)
+    if not kind then return end
 
     local phase,recover_at,strike_at=0,nil,nil
     if data.timer1>0 then
@@ -69,7 +81,7 @@ function sample(unit,previous,tick)
         phase=.5+.5*math.min(1,(tick-recover_at)/return_ticks)
     else return end
     return {id=unit.id,target=target.id,action=attack.id,tool=data.attack_item_id,
-        x=pos.x,y=pos.y,z=pos.z,direction=direction,thrust=skill==df.job_skill.SPEAR,
+        x=pos.x,y=pos.y,z=pos.z,direction=direction,kind=kind,
         target_x=target.pos.x,target_y=target.pos.y,
         phase=phase,recover_at=recover_at,strike_at=strike_at,tick=tick,
         outcome=previous and previous.action==attack.id and previous.outcome or nil}
@@ -148,4 +160,17 @@ function thrust_effect(phase)
         alpha=246*remaining*remaining
     end
     return math.floor(alpha+.5),math.floor(travel*1000+.5)
+end
+
+function effect(a,renderer)
+    if a.kind=='thrust' then
+        if renderer.combat_spear_fx then return thrust_effect(a.phase) end
+        return 0
+    end
+    if not renderer.combat_strike_fx then return 0 end
+    if a.kind=='impact' and renderer.combat_attack_variants then
+        if a.phase<.49 or a.phase>=.72 then return 0 end
+        return math.floor(255*((.72-a.phase)/.23)^2+.5)
+    end
+    return strike_alpha(a.phase)
 end

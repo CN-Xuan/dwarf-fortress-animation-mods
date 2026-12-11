@@ -48,11 +48,19 @@ static int work_pose_tests(void) {
     free(hit);
     WorkSnapshot *strike=parse_work_snapshot(strike_row,strlen(strike_row));
     WORK_CHECK(strike && strike->poses[0].strike_alpha==220 && strike->poses[0].attack_direction==-3 &&
-        strike->poses[0].swing_texpos==0 && !strike->poses[0].strike_thrust);
+        strike->poses[0].swing_texpos==0 && !strike->poses[0].strike_kind);
     free(strike);
     strike=parse_work_snapshot(thrust_row,strlen(thrust_row));
-    WORK_CHECK(strike && strike->poses[0].strike_thrust && strike->poses[0].strike_travel==850 &&
+    WORK_CHECK(strike && strike->poses[0].strike_kind && strike->poses[0].strike_travel==850 &&
         strike->poses[0].attack_direction==4);
+    free(strike);
+    const char *impact_row="42 10 20 0 a 4 255 b\n";
+    const char *lash_row="42 10 20 0 a -4 240 l\n";
+    strike=parse_work_snapshot(impact_row,strlen(impact_row));
+    WORK_CHECK(strike && strike->poses[0].strike_kind==STRIKE_IMPACT);
+    free(strike);
+    strike=parse_work_snapshot(lash_row,strlen(lash_row));
+    WORK_CHECK(strike && strike->poses[0].strike_kind==STRIKE_LASH);
     free(strike);
     WORK_CHECK(!parse_work_snapshot(bad_thrust,strlen(bad_thrust)));
     WORK_CHECK(!parse_work_snapshot(bad_strike,strlen(bad_strike)));
@@ -61,14 +69,14 @@ static int work_pose_tests(void) {
         if(!direction)continue;
         Draw draw={.rect={100,100,48,48},.strike_alpha=240,.strike_direction=direction};
         const FPoint center=strike_center(&draw);
-        TextureVertex points[24];
-        strike_mesh(&draw,points);
-        for(int i=0;i<24;++i){
+        TextureVertex points[48];
+        sweep_mesh(&draw,points,0);
+        for(int i=0;i<48;++i){
             WORK_CHECK(fabsf(points[i].position.x-center.x)<=48*.55f &&
                 fabsf(points[i].position.y-center.y)<=48*.55f &&
-                points[i].color.a>0 && points[i].color.a<=240);
+                points[i].color.a<=240);
         }
-        draw.strike_thrust=1;
+        draw.strike_kind=STRIKE_THRUST;
         const FPoint axis=strike_axis(direction);
         thrust_mesh(&draw,points);
         const FPoint initial_tip=points[4].position;

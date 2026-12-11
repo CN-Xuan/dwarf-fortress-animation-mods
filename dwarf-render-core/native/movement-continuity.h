@@ -126,12 +126,12 @@ static const WorkPose *matching_stationary_pose(int32_t id,int x,int y) {
     const WorkPose *pose=bsearch(&key,work->poses,work->count,sizeof(WorkPose),work_id_compare);
     return pose && pose->x==x && pose->y==y ? pose:NULL;
 }
-static const WorkPose *matching_hit(int32_t texture,int x,int y) {
-    if(!work_data || !work_data->hit_count || texture<=0)return NULL;
+static const WorkPose *matching_combat_pose(int32_t texture,int x,int y) {
+    if(!work_data || texture<=0)return NULL;
     int32_t id;
     if(actor_occupancy(actor_data,x,y,&id)!=1)return NULL;
     const WorkPose *pose=matching_stationary_pose(id,x,y);
-    return pose && pose->hit ? pose:NULL;
+    return pose && (pose->hit || pose->attack_direction) ? pose:NULL;
 }
 static int matching_dodge(int x,int y) {
     if(!work_data || !work_data->dodge_count)return 0;
@@ -492,10 +492,10 @@ static MotionResult *get_walking_movement(void *manager,MotionResult *out,const 
             return out;
         }
         if(!out->active || out->progress>=1){
-            const WorkPose *hit=matching_hit(tex,x,y);
-            if(hit){
+            const WorkPose *pose=matching_combat_pose(tex,x,y);
+            if(pose){
                 *out=(MotionResult){.active=1,.sx=(float)x,.sy=(float)y,.progress=1,
-                    .movement_id=STATIONARY_POSE_FLAG|(uint32_t)hit->id};
+                    .movement_id=STATIONARY_POSE_FLAG|(uint32_t)pose->id};
                 ReleaseSRWLockShared(&snapshot_lock);
                 return out;
             }
@@ -540,7 +540,7 @@ static MotionResult *get_walking_movement(void *manager,MotionResult *out,const 
     }
     int valid;
     if(foot || head)valid=resolve_status_actor(tex,cx,cy);
-    else valid=matching_hit(tex,cx,cy) || resolve_visual_unit(snapshot_data,tex,cx,cy,&unit);
+    else valid=matching_combat_pose(tex,cx,cy) || resolve_visual_unit(snapshot_data,tex,cx,cy,&unit);
     ReleaseSRWLockShared(&snapshot_lock);
     if(!valid)return out;
     MotionResult center;get_walking_movement(manager,&center,vp,1,cx,cy);
@@ -574,7 +574,7 @@ static MotionResult *get_movement_wrapper(void *manager,MotionResult *out,const 
             if (layer==1) InterlockedIncrement64(&dodge_passthrough);
         } else if (pose && (!out->active || out->progress>=1)) {
             Unit unit;
-            if (pose->hit || (find_unit(snapshot_data,cx,cy,&unit) && unit.id==occupant && unit.gait==DWARF_GAIT))
+            if (pose->hit || pose->attack_direction || (find_unit(snapshot_data,cx,cy,&unit) && unit.id==occupant && unit.gait==DWARF_GAIT))
                 id=occupant;
         }
     }

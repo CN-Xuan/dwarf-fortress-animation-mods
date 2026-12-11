@@ -4,21 +4,29 @@ local df={
     unit_action_type={Attack=1,Move=2,Dodge=3,Jump=4},inv_item_role_type={Weapon=1},
     announcement_type={COMBAT_DODGE=1,COMBAT_JUMP_DODGE_STRIKE=2,COMBAT_PARRY=3,
         COMBAT_BLOCK=4,COMBAT_EVENT_ATTACK_INTERRUPTED=5,COMBAT_STRIKE_DETAILS_2=6},
-    job_skill={AXE=1,SWORD=2,SPEAR=3},unit={find=function(id) return id==42 and target or nil end},
+    item_type={WEAPON=1,SHIELD=2},
+    item_weaponst={is_instance=function() return true end},
+    item_toolst={is_instance=function() return false end},
+    unit={find=function(id) return id==42 and target or nil end},
 }
 local env=setmetatable({df=df},{__index=_G})
 assert(loadfile(root..'/shared/combat.lua','t',env))()
-local attack={id=7,type=1,data={attack={target_unit_id=42,attack_item_id=8,timer1=30,timer2=20}}}
-local unit={id=5,pos={x=10,y=20,z=30},actions={attack},
-    inventory={{mode=1,item={id=8,getMeleeSkill=function() return df.job_skill.AXE end}}}}
+local attack={id=7,type=1,data={attack={target_unit_id=42,attack_item_id=8,attack_id=0,timer1=30,timer2=20}}}
+local raw={verb_2nd='hack',edged=true,contact=40000,penetration=6000}
+local attacks=setmetatable({[0]=raw},{__len=function() return 1 end})
+local weapon={id=8,subtype={attacks=attacks},getType=function() return df.item_type.WEAPON end}
+local unit={id=5,pos={x=10,y=20,z=30},actions={attack},inventory={{mode=1,item=weapon}}}
 local data=attack.data.attack
+for verb,kind in pairs{hack='slash',stab='thrust',bash='impact',lash='lash'} do
+    raw.verb_2nd=verb
+    assert(assert(env.sample(unit,nil,10)).kind==kind)
+end
+data.attack_id=1
+assert(not env.sample(unit,nil,10),'An unknown weapon attack index must not invent an effect')
+data.attack_id=0
+raw.verb_2nd='hack'
 local pose=assert(env.sample(unit,nil,10))
-local weapon=unit.inventory[1].item
-local axe_skill=weapon.getMeleeSkill
-weapon.getMeleeSkill=function() return df.job_skill.SPEAR end
-assert(assert(env.sample(unit,nil,10)).thrust,'An equipped spear requests a thrust')
-weapon.getMeleeSkill=axe_skill
-assert(pose.tool==8 and pose.target==42 and pose.phase==0 and pose.direction==1 and not pose.thrust)
+assert(pose.tool==8 and pose.target==42 and pose.phase==0 and pose.direction==1 and pose.kind=='slash')
 data.timer1=12
 pose=assert(env.sample(unit,pose,28))
 assert(pose.phase>0 and pose.phase<.5 and env.attack_angle(pose)<0)

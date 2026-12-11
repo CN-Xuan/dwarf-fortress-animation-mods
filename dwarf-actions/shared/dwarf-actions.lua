@@ -6,7 +6,7 @@ local combat=reqscript('internal/dwarf-actions/combat')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.6.6'
+local VERSION='0.6.7'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end
@@ -42,11 +42,10 @@ end
 local function same_position(a,b)
     return a.x==b.x and a.y==b.y and a.z==b.z
 end
-local function eligible_dwarf(unit)
-    local flags=unit.flags1
-    return not flags.caged and not flags.on_ground
-        and dfhack.units.isActive(unit) and dfhack.units.isCitizen(unit) and not dfhack.units.isDead(unit)
-        and df.global.world.raws.creatures.all[unit.race].creature_id=='DWARF'
+local function eligible_attacker(unit)
+    local f=unit.flags1
+    return not (f.on_ground or f.caged or f.projectile or f.rider or f.ridden or unit.flags2.swimming)
+        and dfhack.units.isActive(unit) and not dfhack.units.isDead(unit)
 end
 local function tile_visible(pos)
     local block=dfhack.maps.getTileBlock(pos)
@@ -123,7 +122,7 @@ local function capture(tick,vp,wx,wy,wz)
         if combat.dodging(u) then runtime.dodges[u.id]=tick+14 end
         if runtime.dodges[u.id] and tick<runtime.dodges[u.id] then goto continue end
         local attack=combat.sample(u,runtime.combat[u.id],tick)
-        if attack and eligible_dwarf(u) and tile_visible(p) then fighting[u.id]=attack end
+        if attack and eligible_attacker(u) and tile_visible(p) then fighting[u.id]=attack end
         ::continue::
     end
     -- A new attack may replace the current action before eventful delivers the old report.
@@ -193,14 +192,15 @@ local function draw()
             runtime.hits[id]=nil
         elseif vp and hit.z==wz and not reacting[id] then
             local x,y=hit.x-wx,hit.y-wy
+            local attack=runtime.combat[id]
             local unit=df.unit.find(id)
             if x>0 and y>0 and x<vp.dim_x-1 and y<vp.dim_y-1 and unit
                 and same_position(unit.pos,hit) and not dfhack.units.isDead(unit) and not unit.flags1.on_ground
-                and tile_visible(unit.pos) then
+                and tile_visible(unit.pos) and not (attack and combat.effect(attack,n)>0) then
                 if n.combat_hit_pose then
                     rows[#rows+1]=('%d %d %d %.0f h %.0f %.0f %.0f\n'):format(id,x,y,angle,dx,dy,tint)
                     reacting[id]=true
-                elseif eligible_dwarf(unit) and math.abs(angle)>10 then
+                elseif dfhack.units.isCitizen(unit) and math.abs(angle)>10 then
                     -- Older Walking renderers can still show a lateral recoil.
                     rows[#rows+1]=('%d %d %d %.0f\n'):format(id,x,y,angle)
                     reacting[id]=true
@@ -214,14 +214,12 @@ local function draw()
             if not reacting[id] and unit and same_position(unit.pos,a) then
                 local x,y=a.x-wx,a.y-wy
                 local angle=combat.attack_angle(a)
-                local alpha,travel=0,0
-                if a.thrust then
-                    if n.combat_spear_fx then alpha,travel=combat.thrust_effect(a.phase) end
-                elseif n.combat_strike_fx then
-                    alpha=combat.strike_alpha(a.phase)
-                end
-                if a.thrust and alpha>0 then
+                local alpha,travel=combat.effect(a,n)
+                if a.kind=='thrust' and alpha>0 then
                     rows[#rows+1]=('%d %d %d %.0f a %d %d t %d\n'):format(id,x,y,angle,a.direction,alpha,travel)
+                elseif alpha>0 and n.combat_attack_variants and (a.kind=='impact' or a.kind=='lash') then
+                    local token=a.kind=='impact' and 'b' or 'l'
+                    rows[#rows+1]=('%d %d %d %.0f a %d %d %s\n'):format(id,x,y,angle,a.direction,alpha,token)
                 elseif n.combat_facing or alpha>0 then
                     rows[#rows+1]=('%d %d %d %.0f a %d %d\n'):format(id,x,y,angle,a.direction,alpha)
                 elseif math.abs(angle)>10 then

@@ -1,9 +1,10 @@
+enum { STRIKE_SLASH, STRIKE_THRUST, STRIKE_IMPACT, STRIKE_LASH };
 /* Coordinate-relative poses from Dwarf Actions. Both readers and writers
  * use snapshot_lock so occupancy and the published poses can be checked together. */
 typedef struct {
     int32_t id,x,y,millidegrees,breath_permille,swing_texpos,swing_frame,swing_facing,swing_direction;
     int32_t hit,hit_x,hit_y,hit_tint;
-    int32_t attack_direction,strike_alpha,strike_thrust,strike_travel,dodge;
+    int32_t attack_direction,strike_alpha,strike_kind,strike_travel,dodge;
 #if !DRC_ACTIONS
     int32_t targeted;
 #endif
@@ -68,11 +69,19 @@ static WorkSnapshot *parse_work_snapshot(const char *text,size_t length) {
                pose.attack_direction< -4 || pose.attack_direction>4 ||
                pose.strike_alpha<0 || pose.strike_alpha>255)goto invalid;
             if(p<finish){
-                if(finish-p<4 || memcmp(p," t ",3) || !pose.strike_alpha)goto invalid;
-                p+=3;
-                if(!parse_integer(&p,finish,&pose.strike_travel) || pose.strike_travel<0 || pose.strike_travel>1000)
-                    goto invalid;
-                pose.strike_thrust=1;
+                if(finish-p<2 || p[0]!=' ' || !pose.strike_alpha)goto invalid;
+                const char kind=p[1];
+                p+=2;
+                switch(kind){
+                case 't':
+                    if(p==finish || *p++!=' ' || !parse_integer(&p,finish,&pose.strike_travel) ||
+                       pose.strike_travel<0 || pose.strike_travel>1000)goto invalid;
+                    pose.strike_kind=STRIKE_THRUST;
+                    break;
+                case 'b':pose.strike_kind=STRIKE_IMPACT;break;
+                case 'l':pose.strike_kind=STRIKE_LASH;break;
+                default:goto invalid;
+                }
             }
         } else if (finish-p>=3 && p[0]==' ' && p[1]=='h' && p[2]==' ') {
             p+=3;

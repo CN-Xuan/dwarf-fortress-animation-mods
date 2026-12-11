@@ -6,6 +6,7 @@ static GetDrawBlendFn get_draw_blend;
 static SetDrawBlendFn set_draw_blend;
 static volatile LONG64 strike_fx_draws,strike_fx_last_id;
 static volatile LONG64 thrust_fx_draws,thrust_fx_last_id;
+static volatile LONG64 strike_kind_draws[4],strike_kind_last_id[4];
 
 static int strike_effects_available(void) {
     return render_texture_geometry && get_draw_blend && set_draw_blend;
@@ -23,37 +24,52 @@ static FPoint strike_axis(int direction) {
 
 static FPoint strike_center(const Draw *draw) {
     FPoint axis=strike_axis(draw->strike_direction);
-    const float reach=draw->strike_thrust ? .42f+.24f*draw->strike_travel/1000.0f : .53f;
+    const float reach=draw->strike_kind==STRIKE_THRUST ? .42f+.24f*draw->strike_travel/1000.0f : .53f;
     return (FPoint){draw->rect.x+(.50f+axis.x*reach)*draw->rect.w,
                     draw->rect.y+(.48f+axis.y*reach)*draw->rect.h};
 }
 
-static void strike_mesh(const Draw *draw,TextureVertex *vertices) {
-    /* Each pair of triangles is a narrow stroke tapering outward in both
-     * directions. The center is brighter than the two tips. */
-    static const float strokes[][5]={
-        {-.26f,-.34f,.24f,.34f,.045f},
-        {-.29f,.15f,.34f,-.10f,.038f},
-        { .07f,-.28f,.32f,-.40f,.023f},
-        {-.09f,.19f,.20f,.39f,.024f},
-    };
-    FPoint axis=strike_axis(draw->strike_direction);
-    FPoint center=strike_center(draw);
-    for(size_t i=0;i<sizeof(strokes)/sizeof(*strokes);++i){
-        const float *line=strokes[i];
-        float x=(line[0]+line[2])*.5f,y=(line[1]+line[3])*.5f;
-        float dx=line[2]-line[0],dy=line[3]-line[1];
-        float width=line[4]/hypotf(dx,dy);
-        FPoint points[]={{line[0],line[1]},{x-dy*width,y+dx*width},{x+dy*width,y-dx*width},
-                         {x-dy*width,y+dx*width},{line[2],line[3]},{x+dy*width,y-dx*width}};
+static TextureVertex strike_vertex(const Draw *draw,FPoint center,FPoint axis,
+                                   FPoint point,VertexColor color) {
+    return (TextureVertex){
+        {center.x+(point.x*axis.x-point.y*axis.y)*draw->rect.w,
+         center.y+(point.x*axis.y+point.y*axis.x)*draw->rect.h},
+        color,{0,0}};
+}
+
+static void sweep_mesh(const Draw *draw,TextureVertex *vertices,int lash) {
+    const FPoint center=strike_center(draw),axis=strike_axis(draw->strike_direction);
+    const uint8_t corners[]={0,1,2,1,3,2};
+    /* Paired inner and outer edges make a tapered crescent or a fine whip curve. */
+    for(int i=0;i<8;++i){
         for(int j=0;j<6;++j){
-            int alpha=(j==0 || j==4) ? draw->strike_alpha/9:draw->strike_alpha;
-            if(i>=2)alpha=alpha*3/5;
-            float u=points[j].x,v=points[j].y;
-            vertices[i*6+j]=(TextureVertex){
-                {center.x+(u*axis.x-v*axis.y)*draw->rect.w,
-                 center.y+(u*axis.y+v*axis.x)*draw->rect.h},
-                {255,243,222,(uint8_t)alpha},{0,0}};
+            int edge=corners[j];
+            float t=(i+edge/2)/8.0f;
+            float v=(t-.5f)*(lash?.95f:.86f);
+            float u=lash ? .32f-.80f*t+.19f*sinf(t*6.2832f) : .32f-2.65f*v*v;
+            float width=sinf(t*3.14159f)*(lash?.041f:.119f);
+            int alpha=draw->strike_alpha*(edge%2 ? .30f : .13f+.87f*sinf(t*3.14159f));
+            VertexColor color=lash ? (VertexColor){198,217,255,(uint8_t)alpha} :
+                                  (VertexColor){228,248,255,(uint8_t)alpha};
+            vertices[i*6+j]=strike_vertex(draw,center,axis,
+                (FPoint){u-(edge%2)*width,v},color);
+        }
+    }
+}
+
+static void impact_mesh(const Draw *draw,TextureVertex *vertices) {
+    static const FPoint axes[]={{1,0},{-.82f,.57f},{-.82f,-.57f},{.22f,1},{.22f,-1}};
+    const FPoint center=strike_center(draw),axis=strike_axis(draw->strike_direction);
+    float spread=1.0f-draw->strike_alpha/255.0f;
+    for(int i=0;i<5;++i){
+        FPoint ray=axes[i];
+        const float inner_radius=.035f+.10f*spread, outer_radius=(i==0?.34f:.26f)+.12f*spread;
+        const FPoint points[]={{ray.x*inner_radius-ray.y*.05f,ray.y*inner_radius+ray.x*.05f},
+            {ray.x*inner_radius+ray.y*.05f,ray.y*inner_radius-ray.x*.05f},{ray.x*outer_radius,ray.y*outer_radius}};
+        for(int j=0;j<3;++j){
+            VertexColor color=j==2 ? (VertexColor){208,140,81,0} :
+                                  (VertexColor){255,218,156,(uint8_t)draw->strike_alpha};
+            vertices[i*3+j]=strike_vertex(draw,center,axis,points[j],color);
         }
     }
 }
@@ -94,13 +110,19 @@ static void draw_strike_effects(Context *ctx) {
     for(size_t i=0;i<ctx->count;++i){
         const Draw *draw=&ctx->draws[i];
         if(!draw->strike_seen || draw->swing_blocked)continue;
-        TextureVertex vertices[24];
-        if(draw->strike_thrust)thrust_mesh(draw,vertices);
-        else strike_mesh(draw,vertices);
-        if(render_texture_geometry(ctx->renderer,NULL,vertices,24,NULL,0)==0){
+        TextureVertex vertices[48];
+        int count;
+        switch(draw->strike_kind){
+        case STRIKE_THRUST:thrust_mesh(draw,vertices);count=24;break;
+        case STRIKE_IMPACT:impact_mesh(draw,vertices);count=15;break;
+        default:sweep_mesh(draw,vertices,draw->strike_kind==STRIKE_LASH);count=48;break;
+        }
+        if(render_texture_geometry(ctx->renderer,NULL,vertices,count,NULL,0)==0){
+            InterlockedIncrement64(&strike_kind_draws[draw->strike_kind]);
+            InterlockedExchange64(&strike_kind_last_id[draw->strike_kind],draw->id);
             InterlockedIncrement64(&strike_fx_draws);
             InterlockedExchange64(&strike_fx_last_id,draw->id);
-            if(draw->strike_thrust){
+            if(draw->strike_kind==STRIKE_THRUST){
                 InterlockedIncrement64(&thrust_fx_draws);
                 InterlockedExchange64(&thrust_fx_last_id,draw->id);
             }
