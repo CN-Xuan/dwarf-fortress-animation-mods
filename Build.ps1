@@ -28,7 +28,7 @@ foreach($profile in $profiles){
         $internal=Join-Path $scripts 'internal/dwarf-actions'
         $null=New-Item -ItemType Directory -Path $internal
         Copy-Item -LiteralPath (Join-Path $project 'shared/dwarf-actions.lua') -Destination $scripts
-        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','shared/combat.lua','standalone/renderer.lua')){
+        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','shared/combat.lua','bridge/workshops.lua','standalone/renderer.lua')){
             Copy-Item -LiteralPath (Join-Path $project $file) -Destination $internal
         }
         Copy-Item -LiteralPath (Join-Path $native 'dwarf-actions-renderer.dll') -Destination $internal

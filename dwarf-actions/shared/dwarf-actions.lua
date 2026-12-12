@@ -3,10 +3,11 @@ local overlay=require('plugins.overlay')
 local json=require('json')
 local eventful=require('plugins.eventful')
 local combat=reqscript('internal/dwarf-actions/combat')
+local sites=reqscript('internal/dwarf-actions/workshops')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.6.7'
+local VERSION='0.6.8'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end
@@ -19,13 +20,14 @@ if dfhack.filesystem.exists(CONFIG) then
     local ok,p=pcall(json.decode_file,CONFIG)
     if ok and type(p)=='table' and type(p.enabled)=='boolean' then enabled=p.enabled end
 end
-runtime=runtime or {version=VERSION,enabled=enabled,combat={},recent_combat={},hits={},dodges={}}
+runtime=runtime or {version=VERSION,enabled=enabled,combat={},recent_combat={},hits={},dodges={},workers={}}
 function reset()
     if runtime.bridge then runtime.bridge.work_snapshot('') end
     runtime.combat={}
     runtime.recent_combat={}
     runtime.hits={}
     runtime.dodges={}
+    runtime.workers={}
     runtime.tick=nil
     runtime.last_publish=nil
     runtime.retry_renderer_at=nil
@@ -114,15 +116,105 @@ local function on_combat_report(report_id)
         if outcome=='dodge' then runtime.dodges[defender.id]=tick+14 end
     end
 end
+local work_styles={
+    mine={token='p',period=44,lift=14,contact=23,hold=3,back=4200,lean=11300},
+    chop={token='x',vanilla=true,period=49,lift=17,contact=26,hold=4,back=5800,lean=11800},
+    construction={token='m',period=30,lift=8,contact=14,hold=2,back=2200,lean=7900},
+    demolition={token='s',vanilla=true,period=46,lift=13,contact=22,hold=5,back=5400,lean=12000},
+    workshop={token='c',period=27,lift=8,contact=14,hold=2,back=1400,lean=5500},
+}
+
+local function work_target(job,p)
+    if job.job_type==df.job_type.Dig or job.job_type==df.job_type.FellTree then
+        local target=job.pos
+        if p.z~=target.z or math.abs(target.x-p.x)>1 or math.abs(target.y-p.y)>1
+            or same_position(p,target) then return end
+        return job.job_type==df.job_type.Dig and 'mine' or 'chop',target
+    end
+    if not runtime.bridge.work_tool_fx then return end
+    local site=sites.get_construction_site(job,p)
+    local kind='construction'
+    if not site then site=sites.get_demolition_site(job,p);kind='demolition' end
+    if not site then site=sites.get_site(job,p);kind='workshop' end
+    if not site then return end
+    if not site.x1 then return kind,job.pos end
+    return kind,{x=(site.x1+site.x2)//2,y=(site.y1+site.y2)//2}
+end
+
+local function sample_worker(unit,previous,tick)
+    local job=unit.job.current_job
+    if not job or (not runtime.bridge.work_tool_fx and job.job_type~=df.job_type.Dig) then return end
+    local p=unit.pos
+    local kind,target=work_target(job,p)
+    if not kind or not eligible_attacker(unit) or not tile_visible(p) or not dfhack.units.isCitizen(unit)
+        or unit.counters.unconscious~=0 then return end
+    local working=false
+    local types=df.unit_action_type
+    for _,action in ipairs(unit.actions) do
+        if action.type==types.Move or action.type==types.Attack then return end
+        if action.type==types.Job or action.type==types.JobRecover then working=true end
+    end
+    local direction=combat.target_direction(p,target)
+    -- Workers can stand directly on a workbench or a one-tile building.
+    if direction==0 then direction=1 end
+    if previous and previous.kind==kind and previous.job==job.id and previous.direction==direction
+        and same_position(p,previous) and tick>=previous.last_work then
+        -- DF can briefly clear the action slot between successive work ticks.
+        if working then previous.last_work=tick end
+        if tick-previous.last_work<=6 then return previous end
+    end
+    if working then
+        return {kind=kind,job=job.id,start=tick,last_work=tick,x=p.x,y=p.y,z=p.z,direction=direction}
+    end
+end
+
+local function smooth(t)
+    t=math.max(0,math.min(1,t))
+    return t*t*(3-2*t)
+end
+
+local function work_pose(worker,tick)
+    -- A slower lift, quick downswing and brief hold before the body relaxes.
+    local style=work_styles[worker.kind]
+    local age=(tick-worker.start)%style.period
+    local release=style.contact+style.hold
+    local lift=smooth(age/style.lift)
+    local swing=smooth((age-style.lift)/(style.contact-style.lift))
+    local recover=smooth((age-release)/(style.period-release))
+    local travel=.32*(1-lift)+swing-.68*recover
+    local lean=style.back*(swing-lift)+style.lean*(swing-recover)
+    if worker.direction<0 then lean=-lean end
+    local mine=worker.kind=='mine'
+    local vanilla=mine and runtime.mining~='ghost' and runtime.bridge.vanilla_pick_fx
+    if vanilla or (not mine and runtime.work~='ghost' and runtime.bridge.work_flash_fx) then
+        local frame_ticks=style.period>=40 and 4 or 3
+        local frame=(age-style.contact+2)//frame_ticks
+        if frame<0 or frame>3 then return lean,0 end
+        if vanilla then return lean,185,'v',frame end
+        local token=style.token:upper()
+        local mode=runtime.work or 'auto'
+        if runtime.bridge.vanilla_work_fx and (mode=='vanilla' or (mode=='auto' and style.vanilla)) then
+            token='V'..token
+        end
+        return lean,255,token,frame
+    end
+    local alpha=185*smooth((age+1)/math.min(8,style.lift))*(1-recover)
+    return lean,math.max(1,alpha),style.token,travel*1000
+end
+
 local function capture(tick,vp,wx,wy,wz)
-    local fighting={}
+    local fighting,workers={},{}
     for _,u in ipairs(df.global.world.units.active) do
         local p=u.pos
         if p.z~=wz or p.x<=wx or p.y<=wy or p.x>=wx+vp.dim_x-1 or p.y>=wy+vp.dim_y-1 then goto continue end
         if combat.dodging(u) then runtime.dodges[u.id]=tick+14 end
         if runtime.dodges[u.id] and tick<runtime.dodges[u.id] then goto continue end
         local attack=combat.sample(u,runtime.combat[u.id],tick)
-        if attack and eligible_attacker(u) and tile_visible(p) then fighting[u.id]=attack end
+        if attack then
+            if eligible_attacker(u) and tile_visible(p) then fighting[u.id]=attack end
+        elseif runtime.bridge.mining_pick_fx then
+            workers[u.id]=sample_worker(u,runtime.workers[u.id],tick)
+        end
         ::continue::
     end
     -- A new attack may replace the current action before eventful delivers the old report.
@@ -137,6 +229,7 @@ local function capture(tick,vp,wx,wy,wz)
         if tick-contact>12 or fighting[id] and fighting[id].action==old.action then runtime.recent_combat[id]=nil end
     end
     runtime.combat=fighting
+    runtime.workers=workers
     runtime.tick=tick
 end
 local function draw()
@@ -209,6 +302,15 @@ local function draw()
         end
     end
     if vp then
+        for id,worker in pairs(runtime.workers) do
+            if not reacting[id] then
+                local angle,alpha,token,travel=work_pose(worker,tick)
+                local row=('%d %d %d %.0f a %d %.0f'):format(
+                    id,worker.x-wx,worker.y-wy,angle,worker.direction,alpha)
+                if token then row=row..(' %s %.0f'):format(token,travel) end
+                rows[#rows+1]=row..'\n'
+            end
+        end
         for id,a in pairs(runtime.combat) do
             local unit=df.unit.find(id)
             if not reacting[id] and unit and same_position(unit.pos,a) then
@@ -237,7 +339,7 @@ local function draw()
     runtime.publishes=(runtime.publishes or 0)+1
 end
 Whole=defclass(Whole,overlay.OverlayWidget)
-Whole.ATTRS{desc='Dwarf combat animations.',viewscreens='dwarfmode',default_enabled=true}
+Whole.ATTRS{desc='Dwarf combat and work animations.',viewscreens='dwarfmode',default_enabled=true}
 function Whole:onRenderFrame()
     local ok,err=pcall(draw)
     if not ok then
@@ -279,13 +381,19 @@ if args[1]=='on' or args[1]=='off' then
         local text,code=dfhack.run_command_silent('overlay','enable',NAME);assert(code==0,text)
     end
     print('Dwarf Actions '..args[1])
+elseif args[1]=='mining' and (args[2]=='vanilla' or args[2]=='ghost') then
+    runtime.mining=args[2]
+    print('Dwarf Actions mining '..runtime.mining)
+elseif args[1]=='work' and (args[2]=='auto' or args[2]=='vanilla' or args[2]=='flash' or args[2]=='ghost') then
+    runtime.work=args[2]
+    print('Dwarf Actions work '..runtime.work)
 elseif not args[1] or args[1]=='status' then
     local attackers=0
     for _ in pairs(runtime.combat) do attackers=attackers+1 end
     print(json.encode{version=VERSION,enabled=runtime.enabled,combat_attackers=attackers,
         publishes=runtime.publishes,renderer=runtime.bridge and runtime.renderer_mode or nil,
         walk_mode=walk_mode.current(),waiting=runtime.waiting,error=runtime.error,
-        combat_hits=runtime.hits_confirmed,
+        mining=runtime.mining or 'vanilla',work=runtime.work or 'auto',combat_hits=runtime.hits_confirmed,
         combat_misses=runtime.misses_confirmed,
         native=runtime.bridge and runtime.bridge.work_status() or nil})
-else print('dwarf-actions on | off | status') end
+else print('dwarf-actions on | off | status | mining ghost | mining vanilla | work auto | work vanilla | work flash | work ghost') end

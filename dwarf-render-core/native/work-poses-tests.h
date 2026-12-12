@@ -63,13 +63,90 @@ static int work_pose_tests(void) {
     WORK_CHECK(strike && strike->poses[0].strike_kind==STRIKE_LASH);
     free(strike);
     WORK_CHECK(!parse_work_snapshot(bad_thrust,strlen(bad_thrust)));
+    const char *pick_row="42 10 20 -11300 a -1 185 p 1000\n";
+    strike=parse_work_snapshot(pick_row,strlen(pick_row));
+    WORK_CHECK(strike && strike->poses[0].strike_kind==STRIKE_PICK &&
+        strike->poses[0].strike_travel==1000 && strike->poses[0].attack_direction==-1);
+    free(strike);
+    const char *bad_pick="42 10 20 0 a -1 185 p -1\n";
+    WORK_CHECK(!parse_work_snapshot(bad_pick,strlen(bad_pick)));
+    const char *flash_row="42 10 20 0 a -1 255 X 3\n";
+    strike=parse_work_snapshot(flash_row,strlen(flash_row));
+    WORK_CHECK(strike && strike->poses[0].work_flash && strike->poses[0].strike_kind==STRIKE_AXE);
+    free(strike);
+    const char *bad_flash="42 10 20 0 a -1 255 S 4\n";
+    WORK_CHECK(!parse_work_snapshot(bad_flash,strlen(bad_flash)));
+    const char *native_row="42 10 20 0 a -4 255 VS 3\n";
+    strike=parse_work_snapshot(native_row,strlen(native_row));
+    WORK_CHECK(strike && strike->poses[0].work_flash==WORK_VANILLA &&
+        strike->poses[0].strike_kind==STRIKE_SLEDGE && strike->poses[0].strike_travel==3);
+    free(strike);
+    const char *invalid_work[]={"42 10 20 0 a -1 255 V\n","42 10 20 0 a 1 255 VX 4\n",
+        "42 10 20 0 a 1 255 Vt 1\n","42 10 20 0 a 1 255 Vc 2\n"};
+    for(int i=0;i<4;++i)WORK_CHECK(!parse_work_snapshot(invalid_work[i],strlen(invalid_work[i])));
     WORK_CHECK(!parse_work_snapshot(bad_strike,strlen(bad_strike)));
     WORK_CHECK(!parse_work_snapshot(bad_dodge,strlen(bad_dodge)));
     for(int direction=-4;direction<=4;++direction){
         if(!direction)continue;
         Draw draw={.rect={100,100,48,48},.strike_alpha=240,.strike_direction=direction};
         const FPoint center=strike_center(&draw);
-        TextureVertex points[48];
+        TextureVertex points[72];
+        draw.strike_kind=STRIKE_PICK;
+        WORK_CHECK(work_tool_mesh(&draw,points)==36);
+        const FPoint raised=points[1].position;
+        WORK_CHECK(raised.y<draw.rect.y);
+        draw.strike_travel=1000;
+        WORK_CHECK(work_tool_mesh(&draw,points)==36);
+        FPoint lowered=points[1].position;
+        FPoint toward=strike_axis(direction);
+        WORK_CHECK((lowered.x-124)*toward.x+(lowered.y-124)*toward.y>0);
+        for(int kind=STRIKE_AXE;kind<=STRIKE_CRAFT;++kind){
+            draw.strike_kind=kind;
+            draw.strike_travel=1000;
+            WORK_CHECK(work_tool_mesh(&draw,points)==24);
+            for(int i=0;i<24;++i)
+                WORK_CHECK(isfinite(points[i].position.x) && isfinite(points[i].position.y) &&
+                    points[i].color.a==draw.strike_alpha);
+            draw.work_flash=1;
+            for(int frame=0;frame<4;++frame){
+                draw.strike_travel=frame;
+                int count=work_tool_mesh(&draw,points);
+                WORK_CHECK(frame==0 ? count==24 : count>24 && count<=72);
+                WORK_CHECK(frame==0 ? points[0].color.a==255 : points[0].color.a<150);
+                if(kind==STRIKE_MALLET || kind==STRIKE_CRAFT){
+                    /* The last quad uses triangle indices 0,1,2,1,3,2. */
+                    FPoint a=points[20].position,b=points[22].position;
+                    WORK_CHECK(fabsf((a.x+b.x)*.5f-(124+48*.74f*toward.x))<.001f);
+                    WORK_CHECK(fabsf((a.y+b.y)*.5f-(100+48*(.53f+.68f*toward.y)))<.001f);
+                    WORK_CHECK(count==(frame==0 ? 24 : kind==STRIKE_CRAFT ? 48 : 60));
+                }
+            }
+            draw.work_flash=0;
+        }
+        int octant=work_octant(direction);
+        /* Actual handle directions by row: S SW W NW N NE E SE. */
+        const int handles[]={2,-3,-1,-4,-2,4,1,3};
+        int row=work_sheet_row(SHEET_MINING,octant);
+        WORK_CHECK(row>=0 && row<8);
+        FPoint handle=strike_axis(handles[row]);
+        WORK_CHECK(handle.x*toward.x+handle.y*toward.y<-.99f);
+        /* NW/W/SW must be horizontal reflections of NE/E/SE respectively. */
+        const int swish_rows[]={7,1,6,0,-1,0,2,1,7};
+        for(int frame=0;frame<4;++frame){
+            int flip;
+            SwingRect src=work_source(SHEET_SWISH,octant,frame,&flip);
+            WORK_CHECK(src.y==32*swish_rows[direction+4] && src.x==32*frame);
+            WORK_CHECK(flip==(toward.x<0));
+            for(int sheet=0;sheet<SHEET_COUNT;++sheet){
+                if(sheet==SHEET_SWISH)continue;
+                src=work_source(sheet,octant,frame,&flip);
+                WORK_CHECK(!flip && src.y==32*work_sheet_row(sheet,octant) && src.x==32*frame);
+            }
+        }
+        WORK_CHECK(work_sheet_row(SHEET_SPARKS,octant)==(row+2)%8);
+        WORK_CHECK(work_sheet_row(SHEET_RAM,octant)*2+(octant&1)==row);
+        draw.strike_travel=0;
+        draw.strike_kind=STRIKE_SLASH;
         sweep_mesh(&draw,points,0);
         for(int i=0;i<48;++i){
             WORK_CHECK(fabsf(points[i].position.x-center.x)<=48*.55f &&

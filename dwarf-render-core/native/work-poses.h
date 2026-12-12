@@ -1,10 +1,13 @@
-enum { STRIKE_SLASH, STRIKE_THRUST, STRIKE_IMPACT, STRIKE_LASH };
+enum { STRIKE_SLASH, STRIKE_THRUST, STRIKE_IMPACT, STRIKE_LASH,
+       STRIKE_PICK, STRIKE_AXE, STRIKE_MALLET, STRIKE_SLEDGE, STRIKE_CRAFT,
+       STRIKE_VANILLA_PICK, STRIKE_COUNT };
+enum { WORK_GHOST, WORK_FLASH, WORK_VANILLA };
 /* Coordinate-relative poses from Dwarf Actions. Both readers and writers
  * use snapshot_lock so occupancy and the published poses can be checked together. */
 typedef struct {
     int32_t id,x,y,millidegrees,breath_permille,swing_texpos,swing_frame,swing_facing,swing_direction;
     int32_t hit,hit_x,hit_y,hit_tint;
-    int32_t attack_direction,strike_alpha,strike_kind,strike_travel,dodge;
+    int32_t attack_direction,strike_alpha,strike_kind,strike_travel,work_flash,dodge;
 #if !DRC_ACTIONS
     int32_t targeted;
 #endif
@@ -70,17 +73,34 @@ static WorkSnapshot *parse_work_snapshot(const char *text,size_t length) {
                pose.strike_alpha<0 || pose.strike_alpha>255)goto invalid;
             if(p<finish){
                 if(finish-p<2 || p[0]!=' ' || !pose.strike_alpha)goto invalid;
-                const char kind=p[1];
+                char kind=p[1];
                 p+=2;
+                /* Uppercase work tokens carry a flash frame instead of swing progress. */
+                int vanilla=kind=='V';
+                if(vanilla){
+                    if(p==finish)goto invalid;
+                    kind=*p++;
+                }
+                if(kind=='X' || kind=='M' || kind=='S' || kind=='C'){
+                    pose.work_flash=vanilla ? WORK_VANILLA : WORK_FLASH;
+                    kind+='a'-'A';
+                }else if(vanilla)goto invalid;
                 switch(kind){
-                case 't':
-                    if(p==finish || *p++!=' ' || !parse_integer(&p,finish,&pose.strike_travel) ||
-                       pose.strike_travel<0 || pose.strike_travel>1000)goto invalid;
-                    pose.strike_kind=STRIKE_THRUST;
-                    break;
+                case 't':pose.strike_kind=STRIKE_THRUST;break;
+                case 'p':pose.strike_kind=STRIKE_PICK;break;
+                case 'v':pose.strike_kind=STRIKE_VANILLA_PICK;break;
+                case 'x':pose.strike_kind=STRIKE_AXE;break;
+                case 'm':pose.strike_kind=STRIKE_MALLET;break;
+                case 's':pose.strike_kind=STRIKE_SLEDGE;break;
+                case 'c':pose.strike_kind=STRIKE_CRAFT;break;
                 case 'b':pose.strike_kind=STRIKE_IMPACT;break;
                 case 'l':pose.strike_kind=STRIKE_LASH;break;
                 default:goto invalid;
+                }
+                if(pose.strike_kind==STRIKE_THRUST || pose.strike_kind>=STRIKE_PICK){
+                    if(p==finish || *p++!=' ' || !parse_integer(&p,finish,&pose.strike_travel) ||
+                       pose.strike_travel<0 || pose.strike_travel>1000)goto invalid;
+                    if((pose.work_flash || pose.strike_kind==STRIKE_VANILLA_PICK) && pose.strike_travel>3)goto invalid;
                 }
             }
         } else if (finish-p>=3 && p[0]==' ' && p[1]=='h' && p[2]==' ') {

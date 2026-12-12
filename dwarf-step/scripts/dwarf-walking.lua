@@ -23,7 +23,7 @@ smooth-movement build. Preferences survive restarts. Restart DF after
 installing, updating or removing this native mod.
 ]====]
 
-local VERSION = '0.2.10'
+local VERSION = '0.2.11'
 ACTIONS_HANDOFF = 1
 local FLOOR_STEP_SNAPSHOT_MS = 400
 

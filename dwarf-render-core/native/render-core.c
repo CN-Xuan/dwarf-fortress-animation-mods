@@ -95,7 +95,7 @@ typedef struct {
     int32_t breath_permille;
     int hit,hit_tint;
     float hit_x,hit_y;
-    int strike_alpha,strike_direction,strike_kind,strike_travel,strike_seen;
+    int strike_alpha,strike_direction,strike_kind,strike_travel,work_flash,strike_seen;
     int attack_direction,attack_turn;
     float attack_y;
     void *swing_texture;
@@ -513,6 +513,7 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
                 d->strike_direction=pose->attack_direction;
                 d->strike_kind=pose->strike_kind;
                 d->strike_travel=pose->strike_travel;
+                d->work_flash=pose->work_flash;
                 ctx->has_strikes=1;
             }
             if (!DRC_ACTIONS && pose->swing_texpos==center->texpos && pose->swing_texpos>0 && !center->mirror_shift) {
@@ -1108,6 +1109,7 @@ static int verify_module(HMODULE module) {
     dirty_set_color=(SetColorFn)GetProcAddress(copy_owner,"SDL_SetRenderDrawColor");
     if(!executable((void *)dirty_fill_rect) || !executable((void *)dirty_get_color) || !executable((void *)dirty_set_color))return 0;
     render_texture_geometry=(TextureGeometryFn)GetProcAddress(copy_owner,"SDL_RenderGeometry");
+    query_work_texture=(QueryWorkTextureFn)GetProcAddress(copy_owner,"SDL_QueryTexture");
     get_draw_blend=(GetDrawBlendFn)GetProcAddress(copy_owner,"SDL_GetRenderDrawBlendMode");
     set_draw_blend=(SetDrawBlendFn)GetProcAddress(copy_owner,"SDL_SetRenderDrawBlendMode");
     if(!executable((void *)get_draw_blend) || !executable((void *)set_draw_blend)){
@@ -1459,6 +1461,18 @@ static int work_status(lua_State *s) {
     intfield(s,"hit_flash_draws",InterlockedCompareExchange64(&hit_flash_draws,0,0));
     intfield(s,"dodge_passthrough",InterlockedCompareExchange64(&dodge_passthrough,0,0));
     intfield(s,"strike_fx_draws",InterlockedCompareExchange64(&strike_fx_draws,0,0));
+    intfield(s,"mining_pick_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_PICK],0,0));
+    intfield(s,"vanilla_pick_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_VANILLA_PICK],0,0));
+    intfield(s,"vanilla_chop_draws",InterlockedCompareExchange64(&vanilla_work_draws[STRIKE_AXE],0,0));
+    intfield(s,"vanilla_construction_draws",InterlockedCompareExchange64(&vanilla_work_draws[STRIKE_MALLET],0,0));
+    intfield(s,"vanilla_demolition_draws",InterlockedCompareExchange64(&vanilla_work_draws[STRIKE_SLEDGE],0,0));
+    intfield(s,"vanilla_workshop_draws",InterlockedCompareExchange64(&vanilla_work_draws[STRIKE_CRAFT],0,0));
+    intfield(s,"vanilla_pick_last_id",InterlockedCompareExchange64(&strike_kind_last_id[STRIKE_VANILLA_PICK],0,0));
+    intfield(s,"mining_pick_last_id",InterlockedCompareExchange64(&strike_kind_last_id[STRIKE_PICK],0,0));
+    intfield(s,"chop_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_AXE],0,0));
+    intfield(s,"construction_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_MALLET],0,0));
+    intfield(s,"demolition_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_SLEDGE],0,0));
+    intfield(s,"workshop_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_CRAFT],0,0));
     intfield(s,"slash_fx_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_SLASH],0,0));
     intfield(s,"slash_fx_last_id",InterlockedCompareExchange64(&strike_kind_last_id[STRIKE_SLASH],0,0));
     intfield(s,"impact_fx_draws",InterlockedCompareExchange64(&strike_kind_draws[STRIKE_IMPACT],0,0));
@@ -2032,6 +2046,11 @@ __declspec(dllexport) int DRC_LUA_OPEN(lua_State *s) {
     boolfield(s,"combat_strike_fx",1);
     boolfield(s,"combat_spear_fx",1);
     boolfield(s,"combat_attack_variants",1);
+    boolfield(s,"mining_pick_fx",1);
+    boolfield(s,"work_tool_fx",1);
+    boolfield(s,"work_flash_fx",1);
+    boolfield(s,"vanilla_work_fx",1);
+    boolfield(s,"vanilla_pick_fx",1);
     boolfield(s,"combat_facing",1);
     boolfield(s,"combat_dodge_passthrough",1);
     if (DRC_ACTIONS) {

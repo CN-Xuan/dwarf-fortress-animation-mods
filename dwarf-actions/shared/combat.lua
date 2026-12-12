@@ -23,7 +23,7 @@ local function attack_kind(item,index)
     return raw.penetration>=raw.contact*8 and 'thrust' or 'slash'
 end
 
-local function target_direction(pos,target)
+function target_direction(pos,target)
     if target.x~=pos.x then
         local side=target.x<pos.x and -1 or 1
         if target.y~=pos.y then return side*(target.y>pos.y and 3 or 4) end
