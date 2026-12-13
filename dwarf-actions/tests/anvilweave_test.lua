@@ -10,13 +10,13 @@ local host={runtime=rt}
 local m,features={},{}
 local walk={current=function() return 'walking' end,status=function() return {active=true} end,
     get_gait=function(req) return req.id end,bind=function(handle) assert(handle==m) end}
-local function connect(fortress) return env.connect(host,'0.7.1',walk,fortress) end
+local function connect(fortress) return env.connect(host,'0.8.0',walk,fortress) end
 assert(select(2,connect(true))=='missing')
 env.dfhack.findScript=function() return 'anvilweave.lua' end
 assert(select(2,connect(true))=='incompatible')
 aw.CLAIM_API=1
 function aw.register(key,meta)
-    assert(key==id and meta.version=='0.7.1' and meta.optional.anvilweave=='^1.1.1')
+    assert(key==id and meta.version=='0.8.0' and meta.optional.anvilweave=='^1.1.1')
 end
 assert(select(2,connect(false))=='waiting_for_fortress')
 function aw.tryMod() return nil,'duplicate ID' end

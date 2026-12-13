@@ -4,10 +4,11 @@ local json=require('json')
 local eventful=require('plugins.eventful')
 local combat=reqscript('internal/dwarf-actions/combat')
 local sites=reqscript('internal/dwarf-actions/workshops')
+local activity=reqscript('internal/dwarf-actions/activity')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.7.1'
+local VERSION='0.8.0'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end
@@ -26,7 +27,7 @@ if dfhack.filesystem.exists(CONFIG) then
     end
 end
 runtime=runtime or {version=VERSION,settings=settings,enabled=settings.enabled,
-    combat={},recent_combat={},hits={},dodges={},workers={}}
+    combat={},recent_combat={},hits={},dodges={},workers={},meals={}}
 settings=runtime.settings
 local function save_setting(key,value)
     local old=settings[key]
@@ -45,6 +46,7 @@ function reset()
     runtime.hits={}
     runtime.dodges={}
     runtime.workers={}
+    runtime.meals={}
     runtime.speaker=nil
     runtime.tick=nil
     runtime.last_publish=nil
@@ -73,6 +75,10 @@ end
 local function same_position(a,b)
     return a.x==b.x and a.y==b.y and a.z==b.z
 end
+local function observations()
+    local feed=runtime.cooperation and runtime.cooperation.motion
+    return feed and feed.read()
+end
 local function eligible_attacker(unit)
     local f=unit.flags1
     return not (f.on_ground or f.caged or f.projectile or f.rider or f.ridden or unit.flags2.swimming)
@@ -89,6 +95,7 @@ local function visible_speaker(id)
     local u=df.unit.find(id)
     if not u or not eligible_attacker(u) or dfhack.units.isHidden(u)
         or not (dfhack.units.isCitizen(u) or dfhack.units.isResident(u)) then return end
+    if activity.life(observations(),u) then return end
     local p,g=u.pos,df.global
     local vp=g.gps.main_viewport
     local x,y=p.x-g.window_x,p.y-g.window_y
@@ -110,7 +117,7 @@ local function add_speaker(rows,reacting,tick,wx,wy)
     local id=s.id
     local u=visible_speaker(id)
     if age<0 or age>=46 or not u or not same_position(s,u.pos) or reacting[id]
-        or runtime.workers[id] or runtime.combat[id] then
+        or runtime.workers[id] or runtime.meals[id] or runtime.combat[id] then
         runtime.speaker=nil
         return
     end
@@ -209,7 +216,7 @@ local function work_target(job,p)
     return kind,{x=(site.x1+site.x2)//2,y=(site.y1+site.y2)//2}
 end
 
-local function sample_worker(unit,previous,tick)
+local function sample_worker(unit,previous,tick,stream)
     local job=unit.job.current_job
     if not job or (not runtime.bridge.work_tool_fx and job.job_type~=df.job_type.Dig) then return end
     local p=unit.pos
@@ -222,6 +229,8 @@ local function sample_worker(unit,previous,tick)
         if action.type==types.Move or action.type==types.Attack then return end
         if action.type==types.Job or action.type==types.JobRecover then working=true end
     end
+    local started
+    previous,started=activity.work(stream,unit.id,job.id,tick,previous,working)
     local direction=combat.target_direction(p,target)
     -- Workers can stand directly on a workbench or a one-tile building.
     if direction==0 then direction=1 end
@@ -232,7 +241,7 @@ local function sample_worker(unit,previous,tick)
         if tick-previous.last_work<=6 then return previous end
     end
     if working then
-        return {kind=kind,job=job.id,start=tick,last_work=tick,x=p.x,y=p.y,z=p.z,direction=direction}
+        return {kind=kind,job=job.id,start=started,last_work=tick,x=p.x,y=p.y,z=p.z,direction=direction}
     end
 end
 
@@ -271,7 +280,8 @@ local function work_pose(worker,tick)
 end
 
 local function capture(tick,vp,wx,wy,wz)
-    local fighting,workers={},{}
+    local fighting,workers,meals={},{},{}
+    local stream=observations()
     local right,bottom=wx+vp.dim_x-1,wy+vp.dim_y-1
     local candidates=vp.dim_x>2 and vp.dim_y>2 and
         dfhack.units.getUnitsInBox(wx+1,wy+1,wz,right-1,bottom-1,wz) or {}
@@ -287,8 +297,17 @@ local function capture(tick,vp,wx,wy,wz)
         end
         if attack then
             if eligible_attacker(u) and tile_visible(p) then fighting[id]=attack end
-        elseif settings.work and runtime.bridge.mining_pick_fx then
-            workers[id]=sample_worker(u,runtime.workers[id],tick)
+        elseif settings.work then
+            local life=activity.life(stream,u)
+            if life then
+                if eligible_attacker(u) and tile_visible(p) and dfhack.units.isCitizen(u)
+                    and not dfhack.units.isHidden(u) then
+                    meals[id]=activity.meal(u,life,runtime.meals[id],tick)
+                    if meals[id] then stream.life_matches=stream.life_matches+1 end
+                end
+            elseif runtime.bridge.mining_pick_fx then
+                workers[id]=sample_worker(u,runtime.workers[id],tick,stream)
+            end
         end
         ::continue::
     end
@@ -305,6 +324,7 @@ local function capture(tick,vp,wx,wy,wz)
     end
     runtime.combat=fighting
     runtime.workers=workers
+    runtime.meals=meals
     runtime.tick=tick
 end
 local function draw()
@@ -380,6 +400,14 @@ local function draw()
         end
     end
     if vp then
+        for id,meal in pairs(runtime.meals) do
+            if not reacting[id] then
+                local angle=activity.angle(meal,tick)
+                if math.abs(angle)>10 then
+                    rows[#rows+1]=('%d %d %d %.0f\n'):format(id,meal.x-wx,meal.y-wy,angle)
+                end
+            end
+        end
         for id,worker in pairs(runtime.workers) do
             if not reacting[id] then
                 local angle,alpha,token,travel=work_pose(worker,tick)
@@ -542,7 +570,9 @@ if args[1]=='on' or args[1]=='off' then
     change_setting('enabled',args[1]=='on')
     print('Dwarf Actions '..args[1])
 elseif args[1]=='anvilweave' then
-    if not cooperation_status().connected then stop();connect() end
+    local status=cooperation_status()
+    if not status.connected then stop();connect()
+    elseif status.behavior=='unavailable' then runtime.cooperation.retry() end
     print(json.encode(cooperation_status()))
 elseif (args[1]=='walk' or args[1]=='work' or args[1]=='combat' or args[1]=='talk') and (args[2]=='on' or args[2]=='off') then
     if not change_setting(args[1],args[2]=='on') then return end

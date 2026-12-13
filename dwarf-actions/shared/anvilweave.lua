@@ -28,18 +28,29 @@ function connect(host,version,walk,in_fortress)
     if not m then return nil,'blocked',why end
     local rt=host.runtime
     local bridge={}
+    local group=aw.CLAIM_MANY_API==1 and {SLOT,'dwarf.smooth_movement'}
+    local feed=aw.BEHAVIOR_API==1 and reqscript('internal/dwarf-actions/animation-events').new(m,aw) or nil
+    bridge.motion=feed
     local state='idle'
+    local function sync()
+        if not feed then return end
+        if state~='held' then feed.stop();return end
+        local s=rt.settings
+        feed.start(s.walk,s.work,s.work or s.talk)
+    end
+    bridge.retry=sync
     local function connected()
         -- A waiter can be cleared without losing ownership. Probe two
         -- controls since one may be busy running its setter.
         if state~='disconnected' and not pcall(m.enabled,m,'work')
-            and not pcall(m.enabled,m,'enabled') then state='disconnected' end
+            and not pcall(m.enabled,m,'enabled') then state='disconnected';sync() end
         return state~='disconnected'
     end
     local function lost(_,_,reason)
         -- A thrown teardown error vetoes preemption. Do not release or
         -- request a claim from within AnvilWeave's synchronous callback.
         if state=='held' then host.stop_renderer() end
+        if feed then feed.stop() end
         if reason=='cleared' then state='disconnected'
         elseif reason=='preempted' then state='waiting'
         else state='idle' end
@@ -48,16 +59,18 @@ function connect(host,version,walk,in_fortress)
         if state=='held' then return true end
         if state=='disconnected' then return false end
         if state=='waiting' then
-            local ok,owns=pcall(m.owns,m,SLOT)
+            local ok,owns=pcall(group and m.ownsMany or m.owns,m,group or SLOT)
             if not ok then state='disconnected';return false end
             if not owns then return false end
         else
             if not connected() then return false end
-            local held,_,why=m:claim(SLOT,PRIORITY,lost)
+            local claim=group and m.claimMany or m.claim
+            local held,_,why=claim(m,group or SLOT,PRIORITY,lost)
             if why then error(why) end
             if not held then state='waiting';return false end
         end
         state='held'
+        sync()
         return true
     end
     function bridge.release()
@@ -65,15 +78,22 @@ function connect(host,version,walk,in_fortress)
         -- The host has already stopped the renderer. An ordinary release
         -- can synchronously promote the next waiting renderer.
         state='idle'
-        if not pcall(m.release,m,SLOT) then state='disconnected' end
+        sync()
+        if not pcall(group and m.releaseMany or m.release,m,group or SLOT) then state='disconnected' end
     end
     function bridge.report()
         local ok=connected()
-        return {connected=ok,state=state,resource=SLOT,priority=PRIORITY,
-            owner=state~='disconnected' and m:holder(SLOT) or nil}
+        local r=feed and feed.report() or {behavior='standalone'}
+        r.connected,r.state,r.resource,r.priority=ok,state,SLOT,PRIORITY
+        if ok then
+            r.owner=m:holder(SLOT)
+            if group then r.resources={group[1],group[2]};r.smooth_owner=m:holder(group[2]) end
+        end
+        return r
     end
     function bridge.changed(key,value)
         if connected() then
+            if key=='walk' or key=='work' or key=='talk' then sync() end
             m:emit('animation.changed',{key=key,enabled=value})
         end
     end
@@ -97,7 +117,7 @@ function connect(host,version,walk,in_fortress)
                 host.speaker_gesture(event.speaker_id)
             end
         end)
-        walk.bind(m)
+        walk.bind(m,feed)
     end)
     if not ok then m:clear();error(err) end
     return bridge

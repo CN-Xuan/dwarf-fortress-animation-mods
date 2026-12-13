@@ -34,9 +34,10 @@ local function claim()
 end
 
 function current() return mode end
-function bind(m)
+function bind(m,feed)
     assert(not mode, 'Stop the renderer before changing its scheduler')
     client=m
+    gait.runtime.motion=feed
 end
 function get_gait(request)
     local id=type(request)=='table' and request.id
@@ -45,7 +46,7 @@ function get_gait(request)
     local u=rt.units[id]
     if not u or u.visible_gait==nil then return nil end
     return {id=id,style=styles[u.visible_gait],step=u.step,side=u.step%2==1 and -1 or 1,
-        generation=rt.generation}
+        generation=rt.generation,moving=u.moving,direction=u.direction,move_tick=u.move_tick,turn_tick=u.turn_tick}
 end
 function status()
     local s=gait.get_status()

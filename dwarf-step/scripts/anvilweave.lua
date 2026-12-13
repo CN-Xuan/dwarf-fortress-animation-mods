@@ -28,7 +28,13 @@ function connect(host, version, in_fortress, start_renderer, stop_renderer, load
     if not m then return nil, 'blocked' end
 
     local bridge, rt = {}, host.runtime
+    local group=aw.CLAIM_MANY_API==1 and {RESOURCE,'dwarf.smooth_movement'}
+    local feed=aw.BEHAVIOR_API==1 and reqscript('internal/dwarf-step/animation-events').new(m,aw) or nil
+    rt.motion=feed
     local mode, scheduled, requested = 'off', false, false
+    function bridge.retry()
+        if feed and mode=='active' and rt.active then feed.start(true,false,false) end
+    end
     local function lost(_, _, why)
         -- Called before the next owner is granted control. Never call back
         -- into the arbitration API from here, even when teardown fails.
@@ -44,9 +50,11 @@ function connect(host, version, in_fortress, start_renderer, stop_renderer, load
                 return false, err
             end
         end
+        if feed then feed.stop() end
     end
 
     function bridge.stop(actions)
+        if feed then feed.stop() end
         -- A blocked waiter may already have lost its map handle and timer.
         if not bridge.report().connected then return end
         if not actions and scheduled then
@@ -54,7 +62,7 @@ function connect(host, version, in_fortress, start_renderer, stop_renderer, load
             m:cancel('snapshot')
         end
         if requested then
-            m:release(RESOURCE)
+            if group then m:releaseMany(group) else m:release(RESOURCE) end
             requested = false
         end
         mode = actions and 'actions' or 'off'
@@ -77,12 +85,17 @@ function connect(host, version, in_fortress, start_renderer, stop_renderer, load
         end
         if mode=='error' then return end
         if not requested then
-            local _, _, why = m:claim(RESOURCE, PRIORITY, lost)
+            local claim=group and m.claimMany or m.claim
+            local _, _, why = claim(m,group or RESOURCE,PRIORITY,lost)
             if why then error(why) end
             requested = true
         end
-        if not m:owns(RESOURCE) then mode='waiting'; return end
-        if not rt.active then assert(start_renderer(true)) end
+        local owns=group and m.ownsMany or m.owns
+        if not owns(m,group or RESOURCE) then mode='waiting'; return end
+        if not rt.active then
+            assert(start_renderer(true))
+            if feed then feed.start(true,false,false) end
+        end
         mode = 'active'
     end
 
@@ -134,11 +147,15 @@ function connect(host, version, in_fortress, start_renderer, stop_renderer, load
     end
     function bridge.report()
         if not pcall(m.enabled, m, 'lower') then
+            if feed then feed.stop() end
             scheduled, requested, mode=false, false, 'disconnected'
             return {connected=false, state=mode}
         end
-        return {connected=true, state=mode, resource=RESOURCE, priority=PRIORITY,
-            owner=m:holder(RESOURCE), scheduled=scheduled}
+        local r=feed and feed.report() or {behavior='standalone'}
+        r.connected,r.state,r.resource,r.priority=true,mode,RESOURCE,PRIORITY
+        r.owner,r.scheduled=m:holder(RESOURCE),scheduled
+        if group then r.resources={group[1],group[2]};r.smooth_owner=m:holder(group[2]) end
+        return r
     end
 
     local function status()
@@ -154,7 +171,8 @@ function connect(host, version, in_fortress, start_renderer, stop_renderer, load
         local unit=rt.units[id]
         if not unit or unit.visible_gait==nil then return nil end
         return {id=id, style=styles[unit.visible_gait], step=unit.step,
-            side=unit.step%2==1 and -1 or 1, generation=rt.generation}
+            side=unit.step%2==1 and -1 or 1, generation=rt.generation,
+            moving=unit.moving,direction=unit.direction,move_tick=unit.move_tick,turn_tick=unit.turn_tick}
     end
     local ok, why=pcall(function()
         for _, spec in ipairs(options) do control(m,host,table.unpack(spec)) end

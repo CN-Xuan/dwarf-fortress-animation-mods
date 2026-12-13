@@ -28,7 +28,7 @@ foreach($profile in $profiles){
         $internal=Join-Path $scripts 'internal/dwarf-actions'
         $null=New-Item -ItemType Directory -Path $internal
         Copy-Item -LiteralPath (Join-Path $project 'shared/dwarf-actions.lua') -Destination $scripts
-        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','shared/combat.lua','shared/anvilweave.lua','bridge/workshops.lua','standalone/renderer.lua')){
+        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','shared/combat.lua','shared/anvilweave.lua','shared/activity.lua','bridge/workshops.lua','standalone/renderer.lua')){
             Copy-Item -LiteralPath (Join-Path $project $file) -Destination $internal
         }
         Copy-Item -LiteralPath (Join-Path $native 'dwarf-actions-renderer.dll') -Destination $internal
@@ -46,7 +46,8 @@ foreach($profile in $profiles){
         Copy-Item -LiteralPath (Join-Path $project 'README.md') -Destination $package
         Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $internal 'dwarf-step-native.dll')
     }
-    Copy-Item -LiteralPath (Join-Path $project 'info.txt'),(Join-Path $PSScriptRoot 'LICENSE') -Destination $package
+    Copy-Item -LiteralPath (Join-Path $walking 'scripts/animation-events.lua') -Destination $internal
+    Copy-Item -LiteralPath (Join-Path $project 'info.txt'),(Join-Path $project 'preview.png'),(Join-Path $PSScriptRoot 'LICENSE') -Destination $package
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dwarf-render-core/native/vendor/minhook/LICENSE.txt') -Destination (Join-Path $package 'MinHook-LICENSE.txt')
     Write-Output $package
 }

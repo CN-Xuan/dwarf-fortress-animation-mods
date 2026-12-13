@@ -27,7 +27,7 @@ installing, updating or removing this native mod.
 -- standalone command registers map callbacks and starts itself.
 local host=...
 if type(host)~='table' or not host.renderer then host=nil end
-local VERSION = host and host.version or '0.2.12'
+local VERSION = host and host.version or '0.2.13'
 ACTIONS_HANDOFF = 1
 local FLOOR_STEP_SNAPSHOT_MS = 400
 
@@ -325,6 +325,7 @@ function update_snapshot()
     if expand_creatures and not cache.dwarf_length then cache.dwarf_length=dwarf_reference_length(raws) end
     local extra_count,visible_floor_steps=0,0
     local units=runtime.units
+    local feed=runtime.motion and runtime.motion.read()
     local isActive,isCitizen,isResident=dfhack.units.isActive,dfhack.units.isCitizen,dfhack.units.isResident
     -- Ask DFHack to filter before crossing into Lua. Keep an extra tile and
     -- both adjacent floors for the previous position of a ramp/stair arrival.
@@ -381,7 +382,15 @@ function update_snapshot()
             end
             if gait~=nil then
                 local data=units[id]
+                -- A shared step can arrive before or after this frame. Only
+                -- accept a step that joins the last and current native tiles.
+                local move=feed and feed.moves[id]
+                if move and (move.x~=x or move.y~=y or move.z~=z) then move.phase=nil;move=nil end
                 local step=data and data.step or 0
+                if move and not data and move.phase then
+                    step=move.phase
+                    feed.resumed=feed.resumed+1
+                end
                 local walking=dwarf and not (flags.on_ground or flags.caged or flags.projectile or flags.rider or flags.ridden
                     or (unit.flags2 and unit.flags2.swimming))
                 local floor_step=data and data.floor_step
@@ -422,12 +431,28 @@ function update_snapshot()
                             step=0
                         end
                     else step=0 end
+                    if feed and step>0 then
+                        data.from_x,data.from_y,data.from_z=data.x,data.y,data.z
+                        data.changed=feed.checked
+                    else data.changed=nil end
                 end
                 if not data then data={};units[id]=data end
                 data.x=x;data.y=y;data.z=z;data.step=step;data.seen=generation
                 data.walking=walking;data.floor_step=floor_step;data.lower_step=lower_step
                 if runtime.cooperation or host then
                     data.visible_gait=visible and (not dwarf or walking) and gait or nil
+                    data.moving,data.direction=move and move.moving,move and move.direction
+                    data.move_tick,data.turn_tick=move and move.tick,move and move.turn
+                    if move then
+                        move.phase=step
+                        -- A three-tick observation can confirm a stride
+                        -- already rendered. Never play that stride again.
+                        if data.changed and move.tick>=data.changed and move.tick-data.changed<=3
+                            and move.fx==data.from_x and move.fy==data.from_y and move.fz==data.from_z then
+                            feed.steps=feed.steps+1
+                            data.changed=nil
+                        end
+                    end
                 end
                 if lower_step then
                     now=now or dfhack.getTickCount()
@@ -704,6 +729,7 @@ end
 
 -- Only the standalone package uses AnvilWeave. Actions owns its private gait.
 local function connect()
+    runtime.motion=nil
     runtime.cooperation = nil
     local loaded, module = pcall(reqscript, 'internal/dwarf-step/anvilweave')
     if not loaded or type(module)~='table' or type(module.connect)~='function' then
@@ -743,12 +769,15 @@ local args = {...}
 local action = args[1] or 'status'
 if dfhack_flags.enable then action = dfhack_flags.enable_state and 'on' or 'off' end
 if action == 'anvilweave' then
-    if not runtime.cooperation or not runtime.cooperation.report().connected then
+    local status=runtime.cooperation and runtime.cooperation.report()
+    if not status or not status.connected then
         if runtime.active and dfhack.findScript('anvilweave') then
             local ok, why=shutdown()
             if not ok then qerror(tostring(why)) end
         end
         auto_start()
+    elseif status.behavior=='unavailable' then
+        runtime.cooperation.retry()
     end
     print(json.encode(get_status().anvilweave))
 elseif action == 'on' or action == 'off' then
