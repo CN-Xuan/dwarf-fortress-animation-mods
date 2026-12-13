@@ -48,7 +48,10 @@ target.pos={x=9,y=21,z=30}
 pose=assert(env.sample(unit,nil,54))
 assert(pose.direction==-3 and env.attack_angle(pose)==-11600)
 unit.actions[2]={type=df.unit_action_type.Dodge}
-assert(env.dodging(unit) and not env.sample(unit,pose,54))
+local cancelled,dodge=env.sample(unit,pose,54)
+assert(env.dodging(unit) and not cancelled and dodge)
+unit.actions[2].type=df.unit_action_type.Jump
+assert(select(2,env.sample(unit,pose,54)),'jump also takes priority over a strike')
 unit.actions[2]=nil
 assert(not env.dodging(unit))
 unit.inventory[1].mode=2

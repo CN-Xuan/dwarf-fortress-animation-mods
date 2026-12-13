@@ -1,94 +1,142 @@
 --@ module = true
-local standalone = reqscript('internal/dwarf-actions/renderer')
-local mode, prepared = nil, false
-local companion, looked_up
-
-local function walking_module()
-    if not looked_up then
-        if dfhack.findScript('dwarf-walking') then companion = reqscript('dwarf-walking') end
-        looked_up = true
+local renderer = reqscript('internal/dwarf-actions/renderer')
+local mode, claimed, legacy, client
+local styles = {[0]='dwarf', [1]='humanoid', [2]='pet'}
+local gait = setmetatable({}, {__index=_G})
+local directory = assert(dfhack.findScript('dwarf-actions')):gsub('\\','/'):match('^(.*)/')
+local base = directory..'/internal/dwarf-actions/'
+function initialize(version)
+    if not gait.runtime then
+        assert(loadfile(base..'walking.lua','t',gait)){
+            version=version, renderer=renderer, path=base..'dwarf-actions-renderer.dll'}
     end
-    return companion
 end
 
-function current() return mode or 'vanilla' end
-
-function can_switch()
-    local walking = walking_module()
-    return walking and walking.ACTIONS_HANDOFF == 1
+-- Claim before loading the legacy command: it can auto-start on import.
+local function claim()
+    if claimed then return true end
+    dfhack.dwarf_actions_owns_walking = true
+    legacy = dfhack.findScript('dwarf-walking') ~= nil
+    if legacy then
+        local old = reqscript('dwarf-walking')
+        if old.runtime and old.runtime.native and
+                (old.runtime.active or old.runtime.native.status().hooks_attached) then
+            if old.ACTIONS_HANDOFF ~= 1 then
+                return false, 'Disable the old Dwarf Walking mod and restart.'
+            end
+            local ok, why = old.shutdown()
+            if not ok then return false, why end
+        end
+    end
+    if gait.reload_preferences then gait.reload_preferences() end
+    claimed = true
+    return true
 end
 
-local function enable_actions(tick)
-    if not prepared then
-        dfhack.dwarf_actions_owns_walking = true
-        local walking = walking_module()
-        if walking and walking.runtime.native then
-            if walking.ACTIONS_HANDOFF == 1 then
-                local ok, why = walking.shutdown()
-                if not ok then return nil, why end
-            elseif walking.runtime.native.status().installed then
-                return nil, 'Update Dwarf Walking to a version with renderer handoff.'
+function current() return mode end
+function bind(m)
+    assert(not mode, 'Stop the renderer before changing its scheduler')
+    client=m
+end
+function get_gait(request)
+    local id=type(request)=='table' and request.id
+    local rt=gait.runtime
+    if mode~='walking' or not rt.active or math.type(id)~='integer' then return nil end
+    local u=rt.units[id]
+    if not u or u.visible_gait==nil then return nil end
+    return {id=id,style=styles[u.visible_gait],step=u.step,side=u.step%2==1 and -1 or 1,
+        generation=rt.generation}
+end
+function status()
+    local s=gait.get_status()
+    return {legacy_detected=legacy or false,active=s.enabled,angle=s.angle,duration=s.duration_ms,
+        facing=s.directional_facing,creatures=s.creatures,lower=s.lower,
+        units=s.snapshot_units,changes=s.movement_changes,generation=s.generation,polls=s.polls,
+        error=s.error or s.config_error}
+end
+
+function configure(option,value)
+    if not claimed and gait.reload_preferences then gait.reload_preferences() end
+    if option=='duration' or option=='angle' then
+        return gait['set_'..option](tonumber(value))
+    elseif (option=='facing' or option=='creatures' or option=='lower') and
+           (value=='on' or value=='off') then
+        return gait['set_'..option](value=='on')
+    end
+    return false,'Use angle 0..14, duration 100..300, facing on/off, creatures on/off or lower on/off.'
+end
+
+local function release()
+    -- Map unload may already have invalidated the client and cancelled its timer.
+    if client then pcall(client.cancel,client,'snapshot') end
+    if gait.runtime.active or gait.runtime.prior or gait.runtime.release_pending then
+        local ok, why = gait.shutdown()
+        if not ok then return false, why end
+    end
+    renderer.stop()
+    mode = nil
+    return true
+end
+
+local function activate(tick, walking)
+    if walking then
+        local ok, why = gait.enable_step(client~=nil)
+        if not ok then return nil, why end
+        mode = 'walking'
+        if client then
+            local m,rt=client,gait.runtime
+            local generation=rt.generation
+            local scheduled,err=pcall(m.every,m,'snapshot',1,'frames',function()
+                if mode~='walking' or client~=m or rt.generation~=generation or not rt.active then return end
+                local before=rt.changes
+                gait.poll()
+                if not rt.active then m:cancel('snapshot');return end
+                if rt.changes>before then
+                    m:emit('movement',{count=rt.changes-before,total=rt.changes,generation=generation})
+                end
+            end)
+            if not scheduled then
+                local released, reason=release()
+                return nil, released and tostring(err) or reason
             end
         end
-        prepared = true
+        return gait.runtime.native, gait.runtime.generation
     end
-    return standalone.start(tick)
-end
-
-function acquire(tick)
-    if not mode then
-        local walking = walking_module()
-        mode = 'vanilla'
-        if walking and walking.ACTIONS_HANDOFF == 1 and
-            (walking.runtime.active or walking.get_status().preferred_enabled and walking.enable_step()) then
-            mode = 'walking'
-        end
-    end
-    if mode == 'walking' then
-        local walking = walking_module().runtime
-        if walking.active then return walking.native, walking.generation end
-        -- Respect an explicit `dwarf-walking off` for the rest of this map session.
-        mode, prepared = 'vanilla', false
-    end
-    local instance, why = enable_actions(tick)
+    local instance, why = renderer.start(tick)
     if not instance then return nil, why end
-    standalone.update(tick)
+    mode = 'vanilla'
     return instance.native
 end
 
-function switch(tick)
-    if not can_switch() then return false, 'A compatible Dwarf Walking is required.' end
-    local walking = walking_module()
-    if mode ~= 'walking' then
-        standalone.stop()
-        dfhack.dwarf_actions_owns_walking = nil
-        prepared = false
-        local ok, why = walking.enable_step()
-        if not ok then
-            dfhack.dwarf_actions_owns_walking = true
-            return false, why
-        end
-        mode = 'walking'
-    else
-        dfhack.dwarf_actions_owns_walking = true
-        local ok, why = walking.shutdown()
-        if not ok then return false, why end
-        prepared = true
-        local instance, start_error = enable_actions(tick)
-        if not instance then
-            prepared = false
-            dfhack.dwarf_actions_owns_walking = nil
-            local resumed, resume_error = walking.enable_step()
-            return false, resumed and start_error or start_error..' / '..tostring(resume_error)
-        end
-        mode = 'vanilla'
+function acquire(tick, walking)
+    local ok, why = claim()
+    if not ok then return nil, why end
+    if mode=='walking' and not gait.runtime.active then
+        return nil, gait.runtime.error or 'Walking stopped. Use dwarf-actions walk off or restart.'
+    end
+    if not mode then return activate(tick, walking) end
+    if mode=='walking' then return gait.runtime.native,gait.runtime.generation end
+    renderer.update(tick)
+    return renderer.native()
+end
+
+function switch(tick, walking)
+    local previous=mode
+    local ok,why=claim()
+    if not ok then return false,why end
+    ok,why=release()
+    if not ok then return false,why end
+    local instance,err=activate(tick,walking)
+    if not instance then
+        if previous then activate(tick,previous=='walking') end
+        return false,err
     end
     return true
 end
 
 function stop()
-    standalone.stop()
-    mode, prepared = nil, false
-    dfhack.dwarf_actions_owns_walking = nil
-    companion, looked_up = nil, nil
+    local ok,why=release()
+    if not ok then error(why) end
+    claimed,legacy=nil,nil
+    dfhack.dwarf_actions_owns_walking=nil
 end

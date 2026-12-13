@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Actions','Walking','Both')][string]$Mod='Both',
+    [ValidateSet('Actions','Walking','Both')][string]$Mod='Actions',
     [string]$Zig='zig',
     [string]$OutputDirectory=(Join-Path $PSScriptRoot 'build')
 )
@@ -28,10 +28,13 @@ foreach($profile in $profiles){
         $internal=Join-Path $scripts 'internal/dwarf-actions'
         $null=New-Item -ItemType Directory -Path $internal
         Copy-Item -LiteralPath (Join-Path $project 'shared/dwarf-actions.lua') -Destination $scripts
-        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','shared/combat.lua','bridge/workshops.lua','standalone/renderer.lua')){
+        foreach($file in @('shared/speed.lua','shared/walk-mode.lua','shared/combat.lua','shared/anvilweave.lua','bridge/workshops.lua','standalone/renderer.lua')){
             Copy-Item -LiteralPath (Join-Path $project $file) -Destination $internal
         }
         Copy-Item -LiteralPath (Join-Path $native 'dwarf-actions-renderer.dll') -Destination $internal
+        Copy-Item -LiteralPath (Join-Path $project 'README.md') -Destination $package
+        # Use the same movement code without registering a second DFHack command.
+        Copy-Item -LiteralPath (Join-Path $walking 'scripts/dwarf-walking.lua') -Destination (Join-Path $internal 'walking.lua')
     }else{
         $project=$walking
         $internal=Join-Path $scripts 'internal/dwarf-step'
@@ -39,6 +42,8 @@ foreach($profile in $profiles){
         if(@($dll).Count -ne 1){throw "Expected one Walking DLL in $native."}
         $null=New-Item -ItemType Directory -Path $internal
         Copy-Item -LiteralPath (Join-Path $project 'scripts/dwarf-walking.lua') -Destination $scripts
+        Copy-Item -LiteralPath (Join-Path $project 'scripts/anvilweave.lua') -Destination $internal
+        Copy-Item -LiteralPath (Join-Path $project 'README.md') -Destination $package
         Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $internal 'dwarf-step-native.dll')
     }
     Copy-Item -LiteralPath (Join-Path $project 'info.txt'),(Join-Path $PSScriptRoot 'LICENSE') -Destination $package

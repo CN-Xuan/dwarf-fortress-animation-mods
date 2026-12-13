@@ -56,9 +56,12 @@ end
 function sample(unit,previous,tick)
     local pos=unit.pos
     local attack
+    local types=df.unit_action_type
     for _,action in ipairs(unit.actions) do
-        if action.type==df.unit_action_type.Dodge or action.type==df.unit_action_type.Jump then return end
-        if action.type==df.unit_action_type.Attack and action.data.attack.attack_item_id>=0 then
+        local kind=action.type
+        -- Return the dodge flag so the caller need only scan the action list once.
+        if kind==types.Dodge or kind==types.Jump then return nil,true end
+        if kind==types.Attack and action.data.attack.attack_item_id>=0 then
             if not attack or action.data.attack.timer1<attack.data.attack.timer1 then attack=action end
         end
     end

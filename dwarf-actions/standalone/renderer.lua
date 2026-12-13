@@ -1,5 +1,6 @@
 --@ module = true
--- Owns the standalone Actions renderer and its DFHack smooth-movement session.
+-- Load one native module for both movement modes. DF mode owns a minimal
+-- smooth-movement session while WALK uses the full walking sampler.
 local dll='/internal/dwarf-actions/dwarf-actions-renderer.dll'
 local state={active=false}
 
@@ -50,7 +51,8 @@ function update(tick)
 
     local units,occupancy={},{}
     local raws=df.global.world.raws.creatures.all
-    for _,u in ipairs(df.global.world.units.active) do
+    local candidates=dfhack.units.getUnitsInBox(wx-4,wy-4,wz,wx+w+3,wy+h+3,wz)
+    for _,u in ipairs(candidates) do
         local p=u.pos
         local x,y=p.x-wx,p.y-wy
         if p.z==wz and x>=-4 and y>=-4 and x<w+4 and y<h+4 and dfhack.units.isActive(u) then
@@ -67,6 +69,20 @@ function update(tick)
     state.sample={tick=tick,time=now,x=wx,y=wy,z=wz,vp=address,w=w,h=h,paused=paused}
 end
 
+function native()
+    if not state.native then
+        local open,err=package.loadlib(assert(path(),'Actions renderer path missing'),'luaopen_dwarf_actions_renderer')
+        assert(open,err)
+        local n=open()
+        assert(n and n.release_hooks and n.work_snapshot_version==1 and n.lower_steps and
+            n.combat_hit_pose and n.combat_attack_variants and n.combat_spear_fx and n.combat_facing
+            and n.combat_dodge_passthrough and n.vanilla_work_fx and n.work_flash_fx,
+            'Incompatible Actions renderer. Restart after updating.')
+        state.native=n
+    end
+    return state.native
+end
+
 function start(tick)
     if state.active then return state end
     local ok,why=pcall(function()
@@ -75,20 +91,14 @@ function start(tick)
             'Standalone Actions requires Windows DF 53.17 and DFHack 53.17-r1')
         local renderer=df.global.enabler and df.global.enabler.renderer
         assert(renderer and tostring(renderer._type):find('renderer_2d',1,true),'Standalone Actions requires the SDL 2D renderer')
-        if not state.native then
-            local open,err=package.loadlib(assert(path(),'Actions renderer path missing'),'luaopen_dwarf_actions_renderer')
-            assert(open,err)
-            state.native=open()
-        end
-        local n=state.native
-        assert(n and n.release_hooks and n.work_snapshot_version==1 and n.stationary_actions and
-            n.combat_hit_pose and n.combat_strike_fx and n.combat_spear_fx and n.combat_facing and n.combat_dodge_passthrough,
-            'Incompatible Actions renderer')
+        local n=native()
         if state.previous~=nil then stop() end
         state.previous=smooth_enabled()
         if not state.previous then command('enable','smooth-movement') end
         assert(n.install())
         state.owns=true
+        assert(n.set_angle(0))
+        assert(n.set_duration(100))
         update(tick)
         assert(n.set_enabled(true))
         state.active=true

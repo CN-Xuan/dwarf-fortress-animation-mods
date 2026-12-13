@@ -7,7 +7,7 @@ local sites=reqscript('internal/dwarf-actions/workshops')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.6.8'
+local VERSION='0.7.1'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end
@@ -15,12 +15,29 @@ if runtime and runtime.version~=VERSION then
     dfhack.onStateChange['dwarf-actions']=nil
     runtime=nil
 end
-local enabled=true
+walk_mode.initialize(VERSION)
+local settings={enabled=true,walk=true,work=true,combat=true,talk=false}
 if dfhack.filesystem.exists(CONFIG) then
     local ok,p=pcall(json.decode_file,CONFIG)
-    if ok and type(p)=='table' and type(p.enabled)=='boolean' then enabled=p.enabled end
+    if ok and type(p)=='table' then
+        for k in pairs(settings) do
+            if type(p[k])=='boolean' then settings[k]=p[k] end
+        end
+    end
 end
-runtime=runtime or {version=VERSION,enabled=enabled,combat={},recent_combat={},hits={},dodges={},workers={}}
+runtime=runtime or {version=VERSION,settings=settings,enabled=settings.enabled,
+    combat={},recent_combat={},hits={},dodges={},workers={}}
+settings=runtime.settings
+local function save_setting(key,value)
+    local old=settings[key]
+    settings[key]=value
+    local ok,err=pcall(json.encode_file,settings,CONFIG)
+    if not ok then settings[key]=old;error(err) end
+end
+local function clear_events()
+    eventful.onUnitAttack['dwarf-actions']=nil
+    eventful.onReport['dwarf-actions']=nil
+end
 function reset()
     if runtime.bridge then runtime.bridge.work_snapshot('') end
     runtime.combat={}
@@ -28,18 +45,30 @@ function reset()
     runtime.hits={}
     runtime.dodges={}
     runtime.workers={}
+    runtime.speaker=nil
     runtime.tick=nil
     runtime.last_publish=nil
     runtime.retry_renderer_at=nil
 end
-function stop()
+function stop_renderer()
     reset()
-    eventful.onUnitAttack['dwarf-actions']=nil
-    eventful.onReport['dwarf-actions']=nil
+    clear_events()
     runtime.bridge=nil
     runtime.walking_generation=nil
     runtime.waiting=nil
     walk_mode.stop()
+end
+function stop()
+    stop_renderer()
+    if runtime.cooperation then runtime.cooperation.release() end
+end
+local function can_render()
+    if runtime.cooperation then return runtime.cooperation.acquire() end
+    return runtime.aw_state~='blocked'
+end
+function cooperation_status()
+    if runtime.cooperation then return runtime.cooperation.report() end
+    return {connected=false,state=runtime.aw_state or 'unavailable',error=runtime.aw_error}
 end
 local function same_position(a,b)
     return a.x==b.x and a.y==b.y and a.z==b.z
@@ -52,6 +81,45 @@ end
 local function tile_visible(pos)
     local block=dfhack.maps.getTileBlock(pos)
     return block and not block.designation[pos.x%16][pos.y%16].hidden
+end
+
+-- React once to the first speaker, using only the unit ID and game time.
+-- Never retain the dialogue, a DF object, or a position across map changes.
+local function visible_speaker(id)
+    local u=df.unit.find(id)
+    if not u or not eligible_attacker(u) or dfhack.units.isHidden(u)
+        or not (dfhack.units.isCitizen(u) or dfhack.units.isResident(u)) then return end
+    local p,g=u.pos,df.global
+    local vp=g.gps.main_viewport
+    local x,y=p.x-g.window_x,p.y-g.window_y
+    if vp and p.z==g.window_z and x>0 and y>0 and x<vp.dim_x-1 and y<vp.dim_y-1
+        and tile_visible(p) then return u end
+end
+function speaker_gesture(id)
+    if not runtime.enabled or not runtime.bridge or not settings.talk then return end
+    local unit=visible_speaker(id)
+    if not unit then return end
+    local p=unit.pos
+    runtime.speaker={id=id,x=p.x,y=p.y,z=p.z,
+        tick=df.global.cur_year*403200+df.global.cur_year_tick}
+end
+local function add_speaker(rows,reacting,tick,wx,wy)
+    local s=runtime.speaker
+    if not s then return end
+    local age=tick-s.tick
+    local id=s.id
+    local u=visible_speaker(id)
+    if age<0 or age>=46 or not u or not same_position(s,u.pos) or reacting[id]
+        or runtime.workers[id] or runtime.combat[id] then
+        runtime.speaker=nil
+        return
+    end
+    -- Allow the previous stride to settle, then ease in and return upright.
+    if age<16 then return end
+    local angle=4500*math.sin(math.pi*(age-16)/30)^2
+    if angle<10 then return end
+    rows[#rows+1]=('%d %d %d %.0f\n'):format(id,s.x-wx,s.y-wy,angle)
+    if not s.shown then s.shown=true;runtime.gestures=(runtime.gestures or 0)+1 end
 end
 local function queue_reaction(attack,defender,tick,miss)
     if not defender or not dfhack.units.isActive(defender) or dfhack.units.isDead(defender)
@@ -204,16 +272,23 @@ end
 
 local function capture(tick,vp,wx,wy,wz)
     local fighting,workers={},{}
-    for _,u in ipairs(df.global.world.units.active) do
+    local right,bottom=wx+vp.dim_x-1,wy+vp.dim_y-1
+    local candidates=vp.dim_x>2 and vp.dim_y>2 and
+        dfhack.units.getUnitsInBox(wx+1,wy+1,wz,right-1,bottom-1,wz) or {}
+    for _,u in ipairs(candidates) do
         local p=u.pos
-        if p.z~=wz or p.x<=wx or p.y<=wy or p.x>=wx+vp.dim_x-1 or p.y>=wy+vp.dim_y-1 then goto continue end
-        if combat.dodging(u) then runtime.dodges[u.id]=tick+14 end
-        if runtime.dodges[u.id] and tick<runtime.dodges[u.id] then goto continue end
-        local attack=combat.sample(u,runtime.combat[u.id],tick)
+        if p.z~=wz or p.x<=wx or p.y<=wy or p.x>=right or p.y>=bottom then goto continue end
+        local id=u.id
+        local attack,dodge
+        if settings.combat then
+            attack,dodge=combat.sample(u,runtime.combat[id],tick)
+            if dodge then runtime.dodges[id]=tick+14 end
+            if runtime.dodges[id] and tick<runtime.dodges[id] then goto continue end
+        end
         if attack then
-            if eligible_attacker(u) and tile_visible(p) then fighting[u.id]=attack end
-        elseif runtime.bridge.mining_pick_fx then
-            workers[u.id]=sample_worker(u,runtime.workers[u.id],tick)
+            if eligible_attacker(u) and tile_visible(p) then fighting[id]=attack end
+        elseif settings.work and runtime.bridge.mining_pick_fx then
+            workers[id]=sample_worker(u,runtime.workers[id],tick)
         end
         ::continue::
     end
@@ -237,9 +312,11 @@ local function draw()
     if not runtime.enabled then return end
     local tick=df.global.cur_year*403200+df.global.cur_year_tick
     if runtime.retry_renderer_at and dfhack.getTickCount()<runtime.retry_renderer_at then return end
-    local n,generation=walk_mode.acquire(tick)
+    if not can_render() then return end
+    local n,generation=walk_mode.acquire(tick,settings.walk)
     if not n then
-        if runtime.bridge then reset();runtime.bridge=nil end
+        if runtime.cooperation then stop()
+        elseif runtime.bridge then reset();runtime.bridge=nil end
         runtime.waiting=generation
         runtime.retry_renderer_at=dfhack.getTickCount()+1000
         return
@@ -248,8 +325,9 @@ local function draw()
     runtime.bridge=n
     runtime.walking_generation=generation
     runtime.waiting=nil
-    runtime.renderer_mode=generation and 'shared' or 'standalone'
-    if not eventful.onUnitAttack['dwarf-actions'] then
+    runtime.renderer_mode=generation and 'integrated' or 'standalone'
+    if not settings.work and not settings.combat and not runtime.speaker and not runtime.last_publish then return end
+    if settings.combat and not eventful.onUnitAttack['dwarf-actions'] then
         eventful.onUnitAttack['dwarf-actions']=on_wound
         eventful.enableEvent(eventful.eventType.UNIT_ATTACK,1)
         eventful.onReport['dwarf-actions']=on_combat_report
@@ -258,7 +336,7 @@ local function draw()
     local rows={}
     local wx,wy,wz=df.global.window_x,df.global.window_y,df.global.window_z
     local vp=df.global.gps.main_viewport
-    if vp then
+    if vp and (settings.work or settings.combat) then
         local view=('%d %d %d %d %d'):format(wx,wy,wz,vp.dim_x,vp.dim_y)
         if runtime.tick~=tick or runtime.sampled_view~=view then
             capture(tick,vp,wx,wy,wz)
@@ -330,16 +408,21 @@ local function draw()
             end
         end
     end
+    if runtime.speaker then add_speaker(rows,reacting,tick,wx,wy) end
     local data,now=table.concat(rows),dfhack.getTickCount()
     local last=runtime.last_publish
     if last and last.data==data and last.x==wx and last.y==wy and last.z==wz and now>=last.time
         and (#data==0 or now-last.time<150) then return end
     assert(n.work_snapshot(data,wx,wy,wz),'Invalid combat renderer snapshot')
+    if #data==0 and not settings.work and not settings.combat then
+        runtime.last_publish=nil
+        return
+    end
     runtime.last_publish={data=data,x=wx,y=wy,z=wz,time=now}
     runtime.publishes=(runtime.publishes or 0)+1
 end
 Whole=defclass(Whole,overlay.OverlayWidget)
-Whole.ATTRS{desc='Dwarf combat and work animations.',viewscreens='dwarfmode',default_enabled=true}
+Whole.ATTRS{desc='Walking, work and combat animations.',viewscreens='dwarfmode',default_enabled=true}
 function Whole:onRenderFrame()
     local ok,err=pcall(draw)
     if not ok then
@@ -350,37 +433,124 @@ function Whole:onRenderFrame()
     end
 end
 function Whole.overlay_ondisable()stop()end
-local function switch_walk()
-    if not runtime.enabled or not overlay.isOverlayEnabled(NAME) then return end
+local function switch_walk(walking)
+    if not runtime.enabled or not overlay.isOverlayEnabled(NAME) or
+            not dfhack.isMapLoaded() or not dfhack.world.isFortressMode() or not can_render() then
+        save_setting('walk',walking)
+        return true
+    end
     reset()
     runtime.bridge=nil
     runtime.walking_generation=nil
-    local ok, changed, why=pcall(walk_mode.switch,df.global.cur_year*403200+df.global.cur_year_tick)
+    local tick=df.global.cur_year*403200+df.global.cur_year_tick
+    local ok, changed, why=pcall(walk_mode.switch,tick,walking)
     if ok and changed then
+        local saved,err=pcall(save_setting,'walk',walking)
+        if not saved then
+            local reverted,restored=pcall(walk_mode.switch,tick,settings.walk)
+            if not reverted or not restored then stop() end
+            error(err)
+        end
         df.global.gps.force_full_display_count=1
+        return true
     else
         dfhack.printerr('Dwarf Actions: '..tostring(ok and why or changed))
+        return false
     end
+end
+function change_setting(key,value)
+    assert(settings[key]~=nil and type(value)=='boolean','Invalid Actions setting')
+    local changed=settings[key]~=value or (key=='enabled' and runtime.enabled~=value)
+    if key=='enabled' then
+        if not value then stop() end
+        if value and not overlay.isOverlayEnabled(NAME) then
+            if not overlay.get_state().db[NAME] then overlay.rescan() end
+            local text,code=dfhack.run_command_silent('overlay','enable',NAME)
+            assert(code==0,text)
+        end
+        if changed then save_setting(key,value) end
+        runtime.enabled=value
+        runtime.error=nil
+    elseif not changed then return true
+    elseif key=='walk' then
+        if not switch_walk(value) then return false,'Unable to switch movement mode' end
+    elseif key=='talk' then
+        save_setting(key,value)
+        if not value then runtime.speaker=nil end
+    else
+        save_setting(key,value)
+        if not settings.combat then clear_events() end
+        reset()
+    end
+    if changed and runtime.cooperation then runtime.cooperation.changed(key,value) end
+    return true
 end
 Controls=defclass(Controls,speed.Speed)
 function Controls:walk_mode()
-    return walk_mode.current(), runtime.enabled and overlay.isOverlayEnabled(NAME) and walk_mode.can_switch()
+    return walk_mode.current() or (settings.walk and 'walking' or 'vanilla'),
+        runtime.enabled and overlay.isOverlayEnabled(NAME)
 end
-function Controls:switch_walk() switch_walk() end
+function Controls:switch_walk() return change_setting('walk',not settings.walk) end
+function Controls:animation_settings()
+    local choices={}
+    local options={{'walk','Walking'},{'work','Work'},{'combat','Combat and hit reactions'}}
+    if cooperation_status().connected then options[#options+1]={'talk','DwarfTalk gestures'} end
+    for _,entry in ipairs(options) do
+        local key=entry[1]
+        choices[#choices+1]={text=(settings[key] and '[ON]  ' or '[OFF] ')..entry[2],
+            on_select=function() change_setting(key,not settings[key]) end}
+    end
+    return require('gui.dialogs').showListPrompt('Dwarf Actions','Select an animation to toggle.',
+        COLOR_WHITE,choices,nil,nil,40)
+end
 OVERLAY_WIDGETS={whole=Whole,speed=Controls}
-dfhack.onStateChange['dwarf-actions-whole']=function(code)
-    if code==SC_MAP_UNLOADED or code==SC_WORLD_UNLOADED or code==SC_MAP_LOADED then stop() end
+local function connect()
+    runtime.cooperation=nil
+    walk_mode.bind(nil)
+    local ok,bridge,reason,detail=pcall(function()
+        local module=reqscript('internal/dwarf-actions/anvilweave')
+        return module.connect(_ENV,VERSION,walk_mode,
+            dfhack.isMapLoaded() and dfhack.world.isFortressMode())
+    end)
+    -- Only a known missing or incompatible library permits unmanaged drawing.
+    -- A failed registration may mean another renderer already owns the slot.
+    if ok then
+        runtime.cooperation=bridge
+        runtime.aw_state=reason
+        runtime.aw_error=detail
+    else
+        runtime.aw_state='blocked'
+        runtime.aw_error=tostring(bridge)
+    end
 end
+dfhack.onStateChange['dwarf-actions-whole']=function(code)
+    if code==SC_MAP_UNLOADED or code==SC_WORLD_UNLOADED then
+        stop()
+        runtime.cooperation=nil
+        runtime.aw_state='waiting_for_fortress'
+        runtime.aw_error=nil
+        walk_mode.bind(nil)
+    elseif code==SC_MAP_LOADED then
+        stop()
+        connect()
+    end
+end
+if not runtime.discovered then connect();runtime.discovered=true end
 if dfhack_flags.module then return end
 local args={...}
 if args[1]=='on' or args[1]=='off' then
-    stop();runtime.enabled=args[1]=='on';runtime.error=nil
-    json.encode_file({enabled=runtime.enabled},CONFIG)
-    if runtime.enabled then
-        if not overlay.get_state().db[NAME] then overlay.rescan() end
-        local text,code=dfhack.run_command_silent('overlay','enable',NAME);assert(code==0,text)
-    end
+    change_setting('enabled',args[1]=='on')
     print('Dwarf Actions '..args[1])
+elseif args[1]=='anvilweave' then
+    if not cooperation_status().connected then stop();connect() end
+    print(json.encode(cooperation_status()))
+elseif (args[1]=='walk' or args[1]=='work' or args[1]=='combat' or args[1]=='talk') and (args[2]=='on' or args[2]=='off') then
+    if not change_setting(args[1],args[2]=='on') then return end
+    print('Dwarf Actions '..args[1]..' '..args[2])
+elseif args[1]=='walk' and args[2] then
+    local ok,why=walk_mode.configure(args[2],args[3])
+    if not ok then qerror(why) end
+    print('Dwarf Actions walk '..args[2]..' '..args[3])
 elseif args[1]=='mining' and (args[2]=='vanilla' or args[2]=='ghost') then
     runtime.mining=args[2]
     print('Dwarf Actions mining '..runtime.mining)
@@ -392,8 +562,10 @@ elseif not args[1] or args[1]=='status' then
     for _ in pairs(runtime.combat) do attackers=attackers+1 end
     print(json.encode{version=VERSION,enabled=runtime.enabled,combat_attackers=attackers,
         publishes=runtime.publishes,renderer=runtime.bridge and runtime.renderer_mode or nil,
-        walk_mode=walk_mode.current(),waiting=runtime.waiting,error=runtime.error,
+        walk_mode=walk_mode.current(),walking=walk_mode.status(),settings=settings,
+        anvilweave=cooperation_status(),gestures=runtime.gestures or 0,
+        waiting=runtime.waiting,error=runtime.error,
         mining=runtime.mining or 'vanilla',work=runtime.work or 'auto',combat_hits=runtime.hits_confirmed,
         combat_misses=runtime.misses_confirmed,
         native=runtime.bridge and runtime.bridge.work_status() or nil})
-else print('dwarf-actions on | off | status | mining ghost | mining vanilla | work auto | work vanilla | work flash | work ghost') end
+else print('dwarf-actions on | off | status | anvilweave | walk on/off | work on/off | combat on/off | talk on/off | walk angle/duration/facing/creatures/lower <value> | mining ghost/vanilla | work auto/vanilla/flash/ghost') end

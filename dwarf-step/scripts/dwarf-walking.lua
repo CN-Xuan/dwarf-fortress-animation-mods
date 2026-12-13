@@ -8,7 +8,7 @@ Tags: fort | interface
 
 Dwarf Walking makes walking dwarves lean alternately left and right between tiles.
 
-Usage: dwarf-walking on|off|status|diagnose|angle <0..14>|duration <100..300>|facing on|off|creatures on|off|lower on|off|self-test
+Usage: dwarf-walking on|off|status|diagnose|anvilweave|angle <0..14>|duration <100..300>|facing on|off|creatures on|off|lower on|off|self-test
 
 The creatures option gives upright humanoids the dwarf gait,
 with reduced lean for taller humanoids. Cats and dogs use a small hop.
@@ -23,7 +23,11 @@ smooth-movement build. Preferences survive restarts. Restart DF after
 installing, updating or removing this native mod.
 ]====]
 
-local VERSION = '0.2.11'
+-- The Actions package loads this file in a private environment. Only the
+-- standalone command registers map callbacks and starts itself.
+local host=...
+if type(host)~='table' or not host.renderer then host=nil end
+local VERSION = host and host.version or '0.2.12'
 ACTIONS_HANDOFF = 1
 local FLOOR_STEP_SNAPSHOT_MS = 400
 
@@ -86,7 +90,7 @@ local function humanoid_lean_percent(unit,dwarf_length)
 end
 local repeat_util = require('repeat-util')
 local json = require('json')
-local KEY = 'dwarf-step/snapshot'
+local KEY = host and 'dwarf-actions/steps' or 'dwarf-step/snapshot'
 local CONFIG = dfhack.getDFPath()..'/dfhack-config/dwarf-step.json'
 
 if runtime and runtime.version ~= VERSION then
@@ -101,7 +105,7 @@ local function finite(value)
 end
 
 local function load_preferences()
-    local defaults = {schema=1, enabled=true, angle=10, duration=200, facing=true}
+    local defaults = {schema=1, enabled=true, angle=10, duration=200, facing=true, creatures=true, lower=true}
     local source = CONFIG
     if not dfhack.filesystem.exists(source) then
         -- A process interruption between the two renames must not reset an
@@ -117,7 +121,8 @@ local function load_preferences()
         or (data.duration ~= nil and (not finite(data.duration) or data.duration%1 ~= 0
             or data.duration < 100 or data.duration > 300)) then
         runtime.config_error = 'Settings could not be read; auto-start is disabled. Use dwarf-walking on/off to save new settings.'
-        return {schema=1, enabled=false, angle=10, duration=200, facing=true}
+        defaults.enabled=false
+        return defaults
     end
     return {schema=1, enabled=data.enabled, angle=data.angle, duration=data.duration or 200,
         facing=data.facing ~= false, creatures=data.creatures ~= false, lower=data.lower ~= false}
@@ -153,6 +158,9 @@ local function persist(next_preferences)
 end
 
 local function save_preferences(changes)
+    if runtime.cooperation and dfhack.dwarf_actions_owns_walking then
+        return false, 'Actions controls movement. Use dwarf-actions walk to change the active gait.'
+    end
     local next_preferences = {}
     for k, v in pairs(preferences) do next_preferences[k] = v end
     for k, v in pairs(changes) do next_preferences[k] = v end
@@ -197,6 +205,10 @@ local function must_command(...)
 end
 
 local function native_module()
+    if host and not runtime.native then
+        runtime.native=host.renderer.native()
+        runtime.native_path=host.path
+    end
     if not runtime.native then
         local script = dfhack.findScript('dwarf-walking')
         if type(script) ~= 'string' then error('Cannot locate the installed Dwarf Walking script.') end
@@ -241,8 +253,9 @@ local function restore_base(respect_external_disable)
     return false, runtime.restore_error
 end
 
-function shutdown(respect_external_disable)
+local function stop_renderer(respect_external_disable)
     repeat_util.cancel(KEY)
+    local release_needed = runtime.active or runtime.prior or runtime.release_pending
     runtime.active = false
     runtime.generation = runtime.generation+1
     runtime.units = {}
@@ -250,9 +263,10 @@ function shutdown(respect_external_disable)
     runtime.snapshot_units = 0
     runtime.snapshot_extra_creatures = 0
     runtime.last_poll_started_ms = nil
-    if runtime.native then
+    if runtime.native and release_needed then
         local release = runtime.native.release_hooks or function() return runtime.native.set_enabled(false) end
         local ok, err = release()
+        runtime.release_pending = not ok
         runtime.native.clear()
         if not ok then
             runtime.error = tostring(err)
@@ -261,6 +275,14 @@ function shutdown(respect_external_disable)
         end
     end
     return restore_base(respect_external_disable)
+end
+
+function shutdown(respect_external_disable)
+    local ok, err = stop_renderer(respect_external_disable)
+    if ok and runtime.cooperation then
+        runtime.cooperation.stop(dfhack.dwarf_actions_owns_walking and preferences.enabled and ready())
+    end
+    return ok, err
 end
 
 function update_snapshot()
@@ -287,11 +309,13 @@ function update_snapshot()
     local x1,y1=wx+(width or 0)+4,wy+(height or 0)+4
     local occupancy=runtime.native.occupancy_snapshot
     local lower={}
+    local depth_limit=1
     if preferences.lower and runtime.native.lower_steps and bounded then
         for slot=0,7 do
             local below=df.global.gps.lower_viewport[slot]
             if below and below.flag.active and below.dim_x==width and below.dim_y==height then
                 lower[slot+1]={tiles={},moving={}}
+                depth_limit=slot+1
             end
         end
     end
@@ -302,7 +326,13 @@ function update_snapshot()
     local extra_count,visible_floor_steps=0,0
     local units=runtime.units
     local isActive,isCitizen,isResident=dfhack.units.isActive,dfhack.units.isCitizen,dfhack.units.isResident
-    for _,unit in ipairs(df.global.world.units.active)do
+    -- Ask DFHack to filter before crossing into Lua. Keep an extra tile and
+    -- both adjacent floors for the previous position of a ramp/stair arrival.
+    local candidates=df.global.world.units.active
+    if host and bounded then
+        candidates=dfhack.units.getUnitsInBox(x0-1,y0-1,wz-depth_limit,x1,y1,wz+1)
+    end
+    for _,unit in ipairs(candidates)do
         if isActive(unit)then
             local pos=unit.pos
             local x,y,z=pos.x,pos.y,pos.z
@@ -396,6 +426,9 @@ function update_snapshot()
                 if not data then data={};units[id]=data end
                 data.x=x;data.y=y;data.z=z;data.step=step;data.seen=generation
                 data.walking=walking;data.floor_step=floor_step;data.lower_step=lower_step
+                if runtime.cooperation or host then
+                    data.visible_gait=visible and (not dwarf or walking) and gait or nil
+                end
                 if lower_step then
                     now=now or dfhack.getTickCount()
                     if now>=lower_step and now-lower_step<FLOOR_STEP_SNAPSHOT_MS then
@@ -499,8 +532,8 @@ function poll()
     end
 end
 
-function enable_step()
-    if dfhack.dwarf_actions_owns_walking then
+local function start_renderer(managed)
+    if not host and dfhack.dwarf_actions_owns_walking then
         return false, 'Use the Dwarf Actions walking button to switch renderers.'
     end
     if runtime.active then return true end
@@ -559,14 +592,22 @@ function enable_step()
         runtime.last_health_ms = nil
         runtime.last_poll_started_ms = nil
         runtime.generation = runtime.generation+1
-        repeat_util.scheduleEvery(KEY, 1, 'frames', function() poll() end)
+        if not managed then repeat_util.scheduleEvery(KEY, 1, 'frames', function() poll() end) end
     end)
     if not ok then
         runtime.error = tostring(err)
-        shutdown()
+        stop_renderer()
         return false, runtime.error
     end
     return runtime.active, runtime.error
+end
+
+function enable_step(managed)
+    if runtime.cooperation then return runtime.cooperation.start() end
+    if runtime.aw_state and runtime.aw_state.state=='blocked' then
+        return false, 'AnvilWeave blocked Walking. Check anvilweave doctor and reconnect.'
+    end
+    return start_renderer(host and managed==true)
 end
 
 function set_preference(value)
@@ -581,12 +622,12 @@ end
 function set_angle(value)
     if not finite(value) or value < 0 or value > 14 then return false, 'Angle must be between 0 and 14 degrees.' end
     local old_angle = preferences.angle
-    if runtime.native then
+    if runtime.active then
         local ok, err = runtime.native.set_angle(value)
         if not ok then return false, err end
     end
     local ok, err = save_preferences({angle=value})
-    if not ok and runtime.native then runtime.native.set_angle(old_angle) end
+    if not ok and runtime.active then runtime.native.set_angle(old_angle) end
     return ok, err
 end
 
@@ -595,12 +636,12 @@ function set_duration(value)
         return false, 'Duration must be a whole number between 100 and 300 milliseconds.'
     end
     local old_duration = preferences.duration
-    if runtime.native then
+    if runtime.active then
         local ok, err = runtime.native.set_duration(value)
         if not ok then return false, err end
     end
     local ok, err = save_preferences({duration=value})
-    if not ok and runtime.native then runtime.native.set_duration(old_duration) end
+    if not ok and runtime.active then runtime.native.set_duration(old_duration) end
     return ok, err
 end
 
@@ -644,6 +685,7 @@ function get_status()
         supported=supported, compatibility_error=not supported and reason or nil,
         error=runtime.error, restore_error=runtime.restore_error, config_error=runtime.config_error,
         config_path=CONFIG, native_path=runtime.native_path, base_prior=runtime.prior,
+        anvilweave=runtime.cooperation and runtime.cooperation.report() or runtime.aw_state,
         snapshot_units=runtime.snapshot_units, movement_changes=runtime.changes,
         generation=runtime.generation, polls=runtime.polls, max_poll_ms=runtime.max_poll_ms,
         mean_poll_ms=runtime.polls > 0 and runtime.total_poll_ms/runtime.polls or 0,
@@ -653,8 +695,31 @@ function get_status()
         df=dfhack.getDFVersion(), dfhack=dfhack.getDFHackVersion()}
 end
 
+if host then
+    function reload_preferences()
+        preferences = load_preferences()
+    end
+    return
+end
+
+-- Only the standalone package uses AnvilWeave. Actions owns its private gait.
+local function connect()
+    runtime.cooperation = nil
+    local loaded, module = pcall(reqscript, 'internal/dwarf-step/anvilweave')
+    if not loaded or type(module)~='table' or type(module.connect)~='function' then
+        runtime.aw_state = {connected=false, state='unavailable'}
+        return
+    end
+    local ok, bridge, reason = pcall(module.connect, _ENV, VERSION, ready(),
+        start_renderer, stop_renderer, load_preferences)
+    runtime.cooperation = ok and bridge or nil
+    runtime.aw_state = {connected=false, state=ok and reason or 'unavailable'}
+end
+
 local function auto_start()
-    if preferences.enabled and ready() and not runtime.active and not dfhack.dwarf_actions_owns_walking then
+    if compatible() then connect() end
+    if preferences.enabled and ready() and not runtime.active and
+            (runtime.cooperation or not dfhack.dwarf_actions_owns_walking) then
         local ok, err = enable_step()
         if not ok then dfhack.printerr('Dwarf Walking not started: '..tostring(err)) end
     end
@@ -662,6 +727,8 @@ end
 
 dfhack.onStateChange.dwarf_step = function(code)
     if code == SC_MAP_UNLOADED or code == SC_WORLD_UNLOADED then
+        runtime.cooperation = nil
+        runtime.aw_state = {connected=false, state='waiting_for_fortress'}
         local ok, err = shutdown()
         if not ok then dfhack.printerr('Dwarf Walking settings restoration failed: '..tostring(err)) end
     elseif code == SC_MAP_LOADED then auto_start() end
@@ -675,11 +742,21 @@ if dfhack_flags.module then return end
 local args = {...}
 local action = args[1] or 'status'
 if dfhack_flags.enable then action = dfhack_flags.enable_state and 'on' or 'off' end
-if action == 'on' or action == 'off' then
+if action == 'anvilweave' then
+    if not runtime.cooperation or not runtime.cooperation.report().connected then
+        if runtime.active and dfhack.findScript('anvilweave') then
+            local ok, why=shutdown()
+            if not ok then qerror(tostring(why)) end
+        end
+        auto_start()
+    end
+    print(json.encode(get_status().anvilweave))
+elseif action == 'on' or action == 'off' then
     local ok, err = set_preference(action == 'on')
     if not ok then qerror('Dwarf Walking: '..tostring(err)) end
     print('Dwarf Walking '..(action == 'off' and 'disabled; preference saved.' or
-        (runtime.active and 'enabled; preference saved.' or 'will start when a fortress is loaded.')))
+        (runtime.active and 'enabled; preference saved.' or
+        (ready() and 'waiting for rendering control.' or 'will start when a fortress is loaded.'))))
 elseif action == 'angle' then
     local ok, err = set_angle(tonumber(args[2]))
     if not ok then qerror(tostring(err)) end

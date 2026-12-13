@@ -1,0 +1,104 @@
+--@ module = true
+-- One owner for Actions' WALK and DF renderers. Loading this adapter does
+-- not load the DLL, claim the display, or write settings.
+local ID, SLOT, PRIORITY='dwarf_actions_playtest','dwarf.pose',20
+local features={
+    {'enabled','Enable Dwarf Actions'},
+    {'walk','Use built-in walking'},
+    {'work','Show work animations'},
+    {'combat','Show combat animations'},
+    {'talk','Lean when speaking (DwarfTalk)'},
+}
+
+local function feature(m,rt,change,key,label)
+    m:feature(key,label,function()
+        if key=='enabled' then return rt.enabled end
+        return rt.settings[key]
+    end,function(_,value) assert(change(key,value)) end)
+end
+
+function connect(host,version,walk,in_fortress)
+    if not dfhack.findScript('anvilweave') then return nil,'missing' end
+    local aw=reqscript('anvilweave')
+    if aw.API~=1 or aw.COOP_API~=1 or aw.CLAIM_API~=1 or type(aw.VERSION)~='string'
+        or not aw.VERSION:match('^1%.%d+%.%d+$') then return nil,'incompatible' end
+    aw.register(ID,{version=version,optional={anvilweave='^1.1.1'}})
+    if not in_fortress then return nil,'waiting_for_fortress' end
+    local m,why=aw.tryMod(ID,1)
+    if not m then return nil,'blocked',why end
+    local rt=host.runtime
+    local bridge={}
+    local state='idle'
+    local function connected()
+        -- A waiter can be cleared without losing ownership. Probe two
+        -- controls since one may be busy running its setter.
+        if state~='disconnected' and not pcall(m.enabled,m,'work')
+            and not pcall(m.enabled,m,'enabled') then state='disconnected' end
+        return state~='disconnected'
+    end
+    local function lost(_,_,reason)
+        -- A thrown teardown error vetoes preemption. Do not release or
+        -- request a claim from within AnvilWeave's synchronous callback.
+        if state=='held' then host.stop_renderer() end
+        if reason=='cleared' then state='disconnected'
+        elseif reason=='preempted' then state='waiting'
+        else state='idle' end
+    end
+    function bridge.acquire()
+        if state=='held' then return true end
+        if state=='disconnected' then return false end
+        if state=='waiting' then
+            local ok,owns=pcall(m.owns,m,SLOT)
+            if not ok then state='disconnected';return false end
+            if not owns then return false end
+        else
+            if not connected() then return false end
+            local held,_,why=m:claim(SLOT,PRIORITY,lost)
+            if why then error(why) end
+            if not held then state='waiting';return false end
+        end
+        state='held'
+        return true
+    end
+    function bridge.release()
+        if state~='held' and state~='waiting' then return end
+        -- The host has already stopped the renderer. An ordinary release
+        -- can synchronously promote the next waiting renderer.
+        state='idle'
+        if not pcall(m.release,m,SLOT) then state='disconnected' end
+    end
+    function bridge.report()
+        local ok=connected()
+        return {connected=ok,state=state,resource=SLOT,priority=PRIORITY,
+            owner=state~='disconnected' and m:holder(SLOT) or nil}
+    end
+    function bridge.changed(key,value)
+        if connected() then
+            m:emit('animation.changed',{key=key,enabled=value})
+        end
+    end
+    local function status()
+        local s=rt.settings
+        return {version=version,enabled=rt.enabled,walk=s.walk,work=s.work,combat=s.combat,
+            talk=s.talk,mode=walk.current() or 'off',state=state,owner=m:holder(SLOT),
+            walking=walk.status().active,publishes=rt.publishes or 0,
+            gestures=rt.gestures or 0}
+    end
+    local ok,err=pcall(function()
+        for _,entry in ipairs(features) do
+            feature(m,rt,host.change_setting,table.unpack(entry))
+        end
+        m:provide('status',status)
+        m:provide('gait',walk.get_gait)
+        m:listen('dwarf_talk','dialogue.delivered','speaker',function(event)
+            if state=='held' and rt.settings.talk and type(event)=='table'
+                and event.kind~='mutter' and math.type(event.speaker_id)=='integer'
+                and event.speaker_id>=0 and event.speaker_id<=2147483647 then
+                host.speaker_gesture(event.speaker_id)
+            end
+        end)
+        walk.bind(m)
+    end)
+    if not ok then m:clear();error(err) end
+    return bridge
+end

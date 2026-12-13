@@ -253,8 +253,10 @@ function Speed:onRenderFrame(dc, rect)
     self.walk_hover_since = self.walk_hover_since or now
     if now-self.walk_hover_since<400 or rect.y1<3 then return end
     local mode, available = self:walk_mode()
-    local text = 'Requires compatible Dwarf Walking'
-    if available then text = mode=='walking' and 'Switch to vanilla movement' or 'Switch to Dwarf Walking' end
+    local text = 'Enable Dwarf Actions to switch'
+    if available then
+        text = (mode=='walking' and 'Switch to DF' or 'Switch to WALK')..' / Right-click: animations'
+    end
     local w = #text+4
     local x = math.max(0,math.min(rect.x2-w+1,dc.width-w))
     local y = rect.y1-3
@@ -280,13 +282,16 @@ function Speed:onRenderBody(dc)
 end
 
 function Speed:onInput(keys)
-    if not keys._MOUSE_L then return false end
+    if not keys._MOUSE_L and not keys._MOUSE_R then return false end
     local x = self:getMousePos()
     if x and x >= walk.x then
         local _, available = self:walk_mode()
-        if available then self:switch_walk() end
+        if keys._MOUSE_R then
+            if available then self:animation_settings() end
+        elseif available then self:switch_walk() end
         return true
     end
+    if not keys._MOUSE_L then return false end
     local preset = preset_at(x)
     if not preset then return false end
     select_cap(preset.cap)

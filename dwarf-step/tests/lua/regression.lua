@@ -1,5 +1,6 @@
 -- Run inside the isolated QA DFHack, never against its live game structures.
-local script_path, output_path, library_path, sampler_path = ...
+local script_path, output_path, library_path, sampler_path, archive = ...
+archive = archive or DWARF_WALKING_TEST_ROOT..'/native/archive'
 assert(script_path and output_path, 'Expected source script and result paths')
 local real_json = require('json')
 local checks, cases = 0, {}
@@ -21,7 +22,10 @@ local function sandbox(options)
         citizens={{id=42,race=0,pos={x=10,y=20,z=3},flags1={on_ground=false,caged=false}}}}
     local source_file=assert(io.open(options.script_path or script_path,'rb'))
     local source_text=source_file:read('*a');source_file:close()
-    local expected_version=assert(source_text:match("local VERSION = '([^']+)'"))
+    -- Model the standalone native build, even when the same Lua source is
+    -- also embedded in Actions. The historical fixtures used a literal.
+    local expected_version=assert(source_text:match("local VERSION = host and host%.version or '([^']+)'")
+        or source_text:match("local VERSION = '([^']+)'"), 'Missing standalone Walking version')
     -- Archived comparison scripts use the game and DFHack versions they shipped with.
     local archived=source_text:find('53.16-r3',1,true)~=nil
     local fixture_df=archived and 'v0.53.16 win64 STEAM' or 'v0.53.17 win64 STEAM'
@@ -93,7 +97,9 @@ local function sandbox(options)
         getDFHackVersion=function()return model.hack_version or fixture_hack end,
         isMapLoaded=function()return model.map end,world={isFortressMode=function()return model.fortress end},
         filesystem={exists=function(path)return fs[path]~=nil end},
-        findScript=function()return 'C:/qa/mods/dwarf-step/scripts_modinstalled/dwarf-walking.lua'end,
+        findScript=function(name)
+            if name=='dwarf-walking' then return 'C:/qa/mods/dwarf-step/scripts_modinstalled/dwarf-walking.lua' end
+        end,
         getTickCount=function()model.clock=model.clock+1;return model.clock end,
         printerr=function(text)model.message=text end,
         screen={findGraphicsTile=function(page,x,y)
@@ -256,8 +262,9 @@ case('per-unit alternation and camera movement',function()
     u.flags1.on_ground=false;u.race=1;m.env.update_snapshot();check(m.rows=='','other race excluded')
 end)
 local tested_version=sandbox().env.get_status().version
-local audit_fixes=tested_version=='0.2.6-fix.1' or tested_version=='0.2.6' or tested_version=='0.2.7-gait.1'
-    or tested_version=='0.2.7-far.2' or tested_version=='0.2.7' or tested_version=='0.2.8' or tested_version=='0.2.9'
+local stable_patch=tonumber(tested_version:match('^0%.2%.(%d+)$'))
+local audit_fixes=(stable_patch and stable_patch>=6) or tested_version=='0.2.6-fix.1'
+    or tested_version=='0.2.7-gait.1' or tested_version=='0.2.7-far.2'
 local creatures_default_on=tested_version=='0.2.5' or audit_fixes
 local lower_build=tested_version=='0.2.4-lower.1' or tested_version=='0.2.4' or creatures_default_on
 if tested_version=='0.2.4-ramp.1' or tested_version=='0.2.4-stairs.1' or lower_build then
@@ -427,7 +434,7 @@ case('viewport occupancy culling preserves global parity and reused records',fun
     m.env.update_snapshot();check(m.env.runtime.units[42]==nil,'departed records removed')
 end)
 case('large population snapshot comparison',function()
-    local baseline=DWARF_WALKING_TEST_ROOT..'/native/archive/audit1/dwarf-walking.lua'
+    local baseline=archive..'/audit1/dwarf-walking.lua'
     local results={}
     for _,which in ipairs{'baseline','optimized'}do
         local m=sandbox{occupancy_snapshot=true,script_path=which=='baseline' and baseline or nil};m.map=true
@@ -451,12 +458,11 @@ case('large population snapshot comparison',function()
     print('synthetic population10000 '..real_json.encode(results))
     benchmarks.population10000=results
 end)
-local sampling_baseline=DWARF_WALKING_TEST_ROOT..'/native/archive/sampling-perf2-baseline/dwarf-walking.lua'
+local sampling_baseline=archive..'/sampling-perf2-baseline/dwarf-walking.lua'
 local sampling_baseline_file=io.open(sampling_baseline,'rb')
 if sampling_baseline_file then sampling_baseline_file:close()end
 if sampler_path or sampling_baseline_file then case('sampling differential across movement membership and lifecycle transitions',function()
-    local baseline=DWARF_WALKING_TEST_ROOT..'/native/archive/sampling-perf2-baseline/dwarf-walking.lua'
-    local a=sandbox{occupancy_snapshot=true,script_path=baseline}
+    local a=sandbox{occupancy_snapshot=true,script_path=sampling_baseline}
     local b=sandbox{occupancy_snapshot=true}
     if creatures_default_on then assert(b.env.set_creatures(false)) end
     local function prepare(m,step)
@@ -721,6 +727,11 @@ case('canonical command works and removed legacy entry cannot resolve',function(
     api.run_script('dwarf-walking','on');check(a.preferences.enabled,'Canonical on persists')
     api.run_script('dwarf-walking','off');check(not a.preferences.enabled,'Canonical off persists')
 end)
+
+if stable_patch and stable_patch>=12 then
+    local tests=DWARF_WALKING_TEST_ROOT..'/tests/lua/cooperation.lua'
+    assert(loadfile(tests))(sandbox,case,check,CONFIG,script_path,tested_version)
+end
 
 local report={passed=true,checks=checks,cases=cases,source=script_path,sampler=sampler_path,benchmarks=benchmarks}
 real_json.encode_file(report,output_path)
