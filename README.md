@@ -50,8 +50,8 @@ The builder runs the native self-tests and writes the mod folders under `build/m
 
 ## Contribute
 
-- Share animation ideas, clips or feedback in [Discussions](https://github.com/CN-Xuan/dwarf-fortress-animation-mods/discussions).
-- Report reproducible issues and find work to help with in [Issues](https://github.com/CN-Xuan/dwarf-fortress-animation-mods/issues).
+- Share animation ideas, clips or feedback in [Discussions](https://github.com/byayoi-org/dwarf-fortress-animation-mods/discussions).
+- Report reproducible issues and find work to help with in [Issues](https://github.com/byayoi-org/dwarf-fortress-animation-mods/issues).
 - See [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a pull request.
 
 Native Linux support is open for investigation. Windows is the supported platform for the builds above.
