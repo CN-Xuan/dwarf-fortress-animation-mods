@@ -1,7 +1,6 @@
 /* Main-view motion survives a brief visual-slot collision. Bind only a unique
  * visible texture to an independently observed, singly occupied citizen tile.
  * Never infer an actor's identity from an ambiguous shared cell or shared art. */
-#define GET_MOVEMENT_RVA 0x1b960
 #define MOTION_SLOTS 8192
 #ifdef DS_DESIGNATION_TRACE
 #include "designation-trace.h"

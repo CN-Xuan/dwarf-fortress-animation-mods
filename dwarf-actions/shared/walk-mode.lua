@@ -5,6 +5,8 @@ local styles = {[0]='dwarf', [1]='humanoid', [2]='pet'}
 local gait = setmetatable({}, {__index=_G})
 local directory = assert(dfhack.findScript('dwarf-actions')):gsub('\\','/'):match('^(.*)/')
 local base = directory..'/internal/dwarf-actions/'
+function supported() return renderer.supported() end
+function aw_path() return renderer.aw_path and renderer.aw_path() end
 function initialize(version)
     if not gait.runtime then
         assert(loadfile(base..'walking.lua','t',gait)){
@@ -15,6 +17,8 @@ end
 -- Claim before loading the legacy command: it can auto-start on import.
 local function claim()
     if claimed then return true end
+    local ok,reason=supported()
+    if not ok then return false,reason end
     dfhack.dwarf_actions_owns_walking = true
     legacy = dfhack.findScript('dwarf-walking') ~= nil
     if legacy then
@@ -103,7 +107,7 @@ local function activate(tick, walking)
         end
         return gait.runtime.native, gait.runtime.generation
     end
-    local instance, why = renderer.start(tick)
+    local instance, why = renderer.start(tick,gait.runtime.version)
     if not instance then return nil, why end
     mode = 'vanilla'
     return instance.native

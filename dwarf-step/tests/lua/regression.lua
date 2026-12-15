@@ -227,7 +227,10 @@ case('strict compatibility fails before loading or changing base',function()
     local baseline=sandbox()
     local df_version=baseline.env.dfhack.getDFVersion()
     local hack_version=baseline.env.dfhack.getDFHackVersion()
-    for _,option in ipairs{{'platform','linux'},{'df_version',df_version:find('53.17',1,true) and '53.16' or '53.17'},{'df_version','53.18'},{'hack_version',hack_version=='53.17-r1' and '53.16-r3' or '53.17-r1'},{'hack_version','53.17-r2'}} do
+    for _,option in ipairs{{'platform','linux'},{'df_version',df_version:find('53.17',1,true) and '53.16' or '53.17'},
+            {'df_version','53.18'},{'df_version','v0.53.17 win64 STEAM experimental'},
+            {'hack_version',hack_version=='53.17-r1' and '53.16-r3' or '53.17-r1'},
+            {'hack_version','53.17-r3'},{'hack_version','53.17-r02'},{'hack_version','53.17-r2rc1'}} do
         local m=sandbox();m.map=true;m[option[1]]=option[2]
         check(not m.env.enable_step(),'unsupported runtime refused')
         check(m.loads==0 and #m.commands==0,'unsupported environment untouched')
@@ -729,8 +732,29 @@ case('canonical command works and removed legacy entry cannot resolve',function(
 end)
 
 if stable_patch and stable_patch>=12 then
+    if stable_patch>=14 then
+        case('standalone native startup on both releases without AW',function()
+            for _,release in ipairs{'53.17-r1','53.17-r2'} do
+                local model=sandbox{skip_load=true}
+                model.hack_version=release
+                model.reload()
+                check(model.loads==0 and not next(model.commands),'title stays inert')
+                model.map=true
+                local env=model.env
+                env.dfhack.onStateChange.dwarf_step(env.SC_MAP_LOADED)
+                local s=env.get_status()
+                check(s.enabled and s.renderer_mode=='native_gait' and s.native.active,'native movement '..release)
+                check(model.loads==1 and model.installs==1,'one renderer')
+                check(env.set_angle(6) and env.set_duration(225) and env.set_creatures(false),'native options')
+                check(env.shutdown() and not model.base.enabled and not next(model.scheduled),'full release')
+            end
+        end)
+    end
     local tests=DWARF_WALKING_TEST_ROOT..'/tests/lua/cooperation.lua'
     assert(loadfile(tests))(sandbox,case,check,CONFIG,script_path,tested_version)
+    if os.getenv('ANVILWEAVE_SCRIPTS') then
+        assert(loadfile(DWARF_WALKING_TEST_ROOT..'/tests/lua/compatibility.lua'))(sandbox,case,check)
+    end
 end
 
 local report={passed=true,checks=checks,cases=cases,source=script_path,sampler=sampler_path,benchmarks=benchmarks}

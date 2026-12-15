@@ -1,5 +1,5 @@
 /* Dwarf Actions profile for the shared renderer. */
-#define RENDERER_VERSION "0.8.0"
+#define RENDERER_VERSION "0.8.1"
 /* Use the gait-capable core in both modes. DF selects zero lean and real time. */
 #define DRC_ACTIONS 0
 #define DRC_VERSION RENDERER_VERSION

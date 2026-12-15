@@ -10,19 +10,31 @@ local host={runtime=rt}
 local m,features={},{}
 local walk={current=function() return 'walking' end,status=function() return {active=true} end,
     get_gait=function(req) return req.id end,bind=function(handle) assert(handle==m) end}
-local function connect(fortress) return env.connect(host,'0.8.0',walk,fortress) end
+local function connect(fortress) return env.connect(host,'0.8.1',walk,fortress) end
 assert(select(2,connect(true))=='missing')
 env.dfhack.findScript=function() return 'anvilweave.lua' end
 assert(select(2,connect(true))=='incompatible')
 aw.CLAIM_API=1
 function aw.register(key,meta)
-    assert(key==id and meta.version=='0.8.0' and meta.optional.anvilweave=='^1.1.1')
+    assert(key==id and meta.version=='0.8.1' and meta.optional.anvilweave=='^1.1.1')
+    if aw.COMPAT_API then
+        assert(meta.compatibility.dfhack=='>=53.17-r1 <=53.17-r2')
+        assert(meta.compatibility.features.native_renderer.plugins['smooth-movement'])
+    else assert(not meta.compatibility) end
 end
 assert(select(2,connect(false))=='waiting_for_fortress')
 function aw.tryMod() return nil,'duplicate ID' end
 local _,reason,detail=connect(true)
 assert(reason=='blocked' and detail=='duplicate ID')
 function aw.tryMod(key,api) assert(key==id and api==1);return m end
+aw.COMPAT_API=1
+function m:canUse(feature)
+    assert(feature=='native_renderer')
+    return self.plugin==true,'missing plugin'
+end
+local blocked,state,why=connect(true)
+assert(not blocked and state=='blocked' and why=='missing plugin' and not m.owner)
+m.plugin=true
 function m:feature(key,label,get,set) features[key]={get=get,set=set} end
 function m:enabled(key)
     assert(not self.stale and self.busy~=key)

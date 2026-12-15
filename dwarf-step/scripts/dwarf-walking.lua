@@ -18,8 +18,10 @@ Standing dwarves also step on visible lower levels and when they arrive on
 the displayed floor via a ramp or connected stairs. The lower option is on
 by default and can be toggled independently.
 
-Requires Windows x64, DF 53.17, DFHack 53.17-r1 and the supported
-smooth-movement build. Preferences survive restarts. Restart DF after
+Native gait requires Windows x64, DF 53.17, DFHack 53.17-r1 or 53.17-r2
+and the corresponding smooth-movement build. AnvilWeave is optional.
+On a later build approved by AnvilWeave's smooth-movement profile only
+smooth movement, facing and lower floors are available. Restart DF after
 installing, updating or removing this native mod.
 ]====]
 
@@ -27,7 +29,7 @@ installing, updating or removing this native mod.
 -- standalone command registers map callbacks and starts itself.
 local host=...
 if type(host)~='table' or not host.renderer then host=nil end
-local VERSION = host and host.version or '0.2.13'
+local VERSION = host and host.version or '0.2.14'
 ACTIONS_HANDOFF = 1
 local FLOOR_STEP_SNAPSHOT_MS = 400
 
@@ -167,7 +169,7 @@ local function save_preferences(changes)
     return persist(next_preferences)
 end
 
-local function compatible()
+local function platform()
     local os_type = tostring(dfhack.getOSType()):lower()
     if os_type ~= 'windows' and os_type ~= 'win32' and os_type ~= 'win64' then
         return false, 'Dwarf Walking currently supports Windows x64 only.'
@@ -176,10 +178,35 @@ local function compatible()
     if version ~= 'v0.53.17 win64 STEAM' and version ~= '53.17' then
         return false, 'Dwarf Walking requires DF 53.17; detected '..tostring(version)..'.'
     end
-    if dfhack.getDFHackVersion() ~= '53.17-r1' then
-        return false, 'Dwarf Walking requires DFHack 53.17-r1; detected '..tostring(dfhack.getDFHackVersion())..'.'
-    end
     return true
+end
+
+-- The native renderer also verifies the loaded plugin before installing.
+-- Do not infer support from AW's command profile or a numeric range.
+local function aw_path()
+    if host or not reqscript then return end
+    local ok,file=pcall(function()
+        return reqscript('internal/dwarf-step/animation-events').renderer_path('walking')
+    end)
+    if ok then return file end
+end
+
+local function bundled(release)
+    return release=='53.17-r1' or release=='53.17-r2'
+end
+
+local function native_release(release)
+    if bundled(release) then return true end
+    if host then return host.renderer.supported() end
+    return aw_path()~=nil
+end
+
+local function compatible()
+    local ok,why=platform()
+    if not ok then return false,why end
+    local hack=dfhack.getDFHackVersion()
+    if native_release(hack) or (not host and runtime.basic and hack==runtime.basic_release) then return true end
+    return false,'Dwarf Walking native gait requires DFHack 53.17-r1 or 53.17-r2. Basic movement requires a supported AnvilWeave host profile. Detected '..tostring(hack)..'.'
 end
 
 local function ready()
@@ -192,6 +219,9 @@ local function command(...)
 end
 
 local function read_base()
+    if runtime.cooperation and runtime.cooperation.readMovement then
+        return assert(runtime.cooperation.readMovement())
+    end
     local ok, text = command('smooth-movement')
     if not ok then error('smooth-movement is unavailable: '..tostring(text)) end
     return {enabled=text:find('smooth-movement: enabled', 1, true) ~= nil,
@@ -205,16 +235,23 @@ local function must_command(...)
 end
 
 local function native_module()
+    if not platform() or not native_release(dfhack.getDFHackVersion()) then
+        error('The native gait renderer requires Windows DF 53.17 with DFHack 53.17-r1 or 53.17-r2.')
+    end
     if host and not runtime.native then
         runtime.native=host.renderer.native()
-        runtime.native_path=host.path
+        runtime.native_path=host.renderer.path and host.renderer.path() or host.path
     end
     if not runtime.native then
         local script = dfhack.findScript('dwarf-walking')
         if type(script) ~= 'string' then error('Cannot locate the installed Dwarf Walking script.') end
         local directory = script:gsub('\\', '/'):match('^(.*)/[^/]+$')
         if not directory then error('Cannot locate the Dwarf Walking mod directory.') end
-        local path = directory..'/internal/dwarf-step/dwarf-step-native.dll'
+        local path = aw_path()
+        if not path then
+            assert(bundled(dfhack.getDFHackVersion()),'AW renderer is unavailable')
+            path=directory..'/internal/dwarf-step/dwarf-step-native.dll'
+        end
         local loader, err = package.loadlib(path, 'luaopen_dwarf_step_native')
         if not loader then error('Cannot load the native mod. Restart after installing the complete Windows package: '..tostring(err)) end
         runtime.native = loader()
@@ -528,23 +565,24 @@ function poll()
     local ok, err = pcall(function()
         if not runtime.last_health_ms or started-runtime.last_health_ms >= 250 then
             runtime.last_health_ms = started
-            local health = runtime.native.status()
-            if health.restart_required or health.healthy == false then error(health.error or 'Native dependency changed; restart DF.') end
+            local health = not runtime.basic and runtime.native.status()
+            if health and (health.restart_required or health.healthy == false) then error(health.error or 'Native dependency changed; restart DF.') end
             local base = read_base()
             if not base.enabled then
                 shutdown(true)
                 runtime.error = 'smooth-movement was disabled externally. Run dwarf-walking on to resume.'
                 return
             end
-            if base.flip ~= preferences.facing or base.zlevel then
+            local lower=runtime.basic==true and preferences.lower
+            if base.flip ~= preferences.facing or base.zlevel~=lower then
                 error('smooth-movement flip/zlevel changed externally. Dwarf Walking stopped; run dwarf-walking on to resume.')
             end
-            if not health.active then
+            if health and not health.active then
                 local rebound, why = runtime.native.set_enabled(true)
                 if not rebound then error(why) end
             end
         end
-        if runtime.active then update_snapshot() end
+        if runtime.active and not runtime.basic then update_snapshot() end
     end)
     local duration = math.max(0, dfhack.getTickCount()-started)
     runtime.polls = runtime.polls+1
@@ -574,13 +612,22 @@ local function start_renderer(managed)
         if not restored then return false, restore_error end
     end
     local ok, err = pcall(function()
-        local n = native_module()
+        local n
+        if runtime.basic then
+            assert(managed and not host and runtime.cooperation and runtime.cooperation.basic,
+                'Basic movement needs an active AnvilWeave connection.')
+        else n=native_module() end
         -- Capture before changing *any* upstream setting. Every failure path
         -- below rolls back this complete snapshot, including failed install.
         runtime.prior = read_base()
         if not runtime.prior.enabled then must_command('enable', 'smooth-movement') end
         must_command('smooth-movement', 'flip', preferences.facing and 'on' or 'off')
-        must_command('smooth-movement', 'zlevel', 'off')
+        must_command('smooth-movement', 'zlevel', runtime.basic and preferences.lower and 'on' or 'off')
+        if runtime.basic then
+            runtime.active,runtime.error,runtime.last_health_ms=true,nil,nil
+            runtime.generation=runtime.generation+1
+            return
+        end
         local installed, install_error = n.install()
         if not installed then error(install_error) end
         local configured, configure_error = n.set_angle(preferences.angle)
@@ -645,6 +692,7 @@ function set_preference(value)
 end
 
 function set_angle(value)
+    if runtime.basic then return false,'Angle requires the native gait renderer.' end
     if not finite(value) or value < 0 or value > 14 then return false, 'Angle must be between 0 and 14 degrees.' end
     local old_angle = preferences.angle
     if runtime.active then
@@ -657,6 +705,7 @@ function set_angle(value)
 end
 
 function set_duration(value)
+    if runtime.basic then return false,'Duration requires the native gait renderer.' end
     if not finite(value) or value%1 ~= 0 or value < 100 or value > 300 then
         return false, 'Duration must be a whole number between 100 and 300 milliseconds.'
     end
@@ -670,32 +719,38 @@ function set_duration(value)
     return ok, err
 end
 
-function set_facing(value)
-    if type(value)~='boolean' then return false,'Facing preference must be boolean.' end
-    local old=preferences.facing
-    local function apply(v) must_command('smooth-movement','flip',v and 'on' or 'off') end
+local function set_base_option(key,option,value)
+    local old=preferences[key]
+    local function apply(v) must_command('smooth-movement',option,v and 'on' or 'off') end
     if runtime.active then
         local changed,why=pcall(apply,value)
         if not changed then return false,tostring(why) end
     end
-    local saved,why=save_preferences({facing=value})
+    local saved,why=save_preferences({[key]=value})
     if not saved and runtime.active then
         local restored,restore_error=pcall(apply,old)
         if not restored then
-            runtime.error='Facing setting rollback failed: '..tostring(restore_error)
+            runtime.error=key..' setting rollback failed: '..tostring(restore_error)
             shutdown()
         end
     end
     return saved,why
 end
 
+function set_facing(value)
+    if type(value)~='boolean' then return false,'Facing preference must be boolean.' end
+    return set_base_option('facing','flip',value)
+end
+
 function set_creatures(value)
+    if runtime.basic then return false,'Creature stepping requires the native gait renderer.' end
     if type(value)~='boolean' then return false,'Creatures preference must be boolean.' end
     return save_preferences({creatures=value})
 end
 
 function set_lower(value)
     if type(value)~='boolean' then return false,'Lower-level preference must be boolean.' end
+    if runtime.basic then return set_base_option('lower','zlevel',value) end
     return save_preferences({lower=value})
 end
 
@@ -704,6 +759,7 @@ function isEnabled() return runtime.active end
 function get_status()
     local supported, reason = compatible()
     return {version=VERSION, enabled=runtime.active, preferred_enabled=preferences.enabled,
+        renderer_mode=supported and (runtime.basic and 'smooth_movement' or 'native_gait') or 'unsupported',
         angle=preferences.angle, duration_ms=preferences.duration, directional_facing=preferences.facing,
         creatures=preferences.creatures, snapshot_extra_creatures=runtime.snapshot_extra_creatures or 0,
         lower=preferences.lower, snapshot_lower_units=runtime.active and runtime.snapshot_lower_units or 0,
@@ -731,19 +787,24 @@ end
 local function connect()
     runtime.motion=nil
     runtime.cooperation = nil
+    runtime.basic=false
+    runtime.basic_release=nil
     local loaded, module = pcall(reqscript, 'internal/dwarf-step/anvilweave')
     if not loaded or type(module)~='table' or type(module.connect)~='function' then
         runtime.aw_state = {connected=false, state='unavailable'}
         return
     end
-    local ok, bridge, reason = pcall(module.connect, _ENV, VERSION, ready(),
-        start_renderer, stop_renderer, load_preferences)
+    local ok, bridge, reason, basic = pcall(module.connect, _ENV, VERSION, ready(),
+        start_renderer, stop_renderer, load_preferences,platform(),native_release(dfhack.getDFHackVersion()))
     runtime.cooperation = ok and bridge or nil
+    runtime.basic=ok and basic==true
+    if runtime.basic then runtime.basic_release=dfhack.getDFHackVersion() end
     runtime.aw_state = {connected=false, state=ok and reason or 'unavailable'}
 end
 
 local function auto_start()
-    if compatible() then connect() end
+    connect()
+    if not compatible() then return end
     if preferences.enabled and ready() and not runtime.active and
             (runtime.cooperation or not dfhack.dwarf_actions_owns_walking) then
         local ok, err = enable_step()

@@ -22,10 +22,18 @@ function connect(host,version,walk,in_fortress)
     local aw=reqscript('anvilweave')
     if aw.API~=1 or aw.COOP_API~=1 or aw.CLAIM_API~=1 or type(aw.VERSION)~='string'
         or not aw.VERSION:match('^1%.%d+%.%d+$') then return nil,'incompatible' end
-    aw.register(ID,{version=version,optional={anvilweave='^1.1.1'}})
+    local checks=aw.COMPAT_API==1
+    local provider=checks and aw.HOST_API==1 and walk.aw_path and walk.aw_path()
+    aw.register(ID,{version=version,optional={anvilweave='^1.1.1'},
+        compatibility=checks and {df='53.17',dfhack=provider and dfhack.getDFHackVersion() or '>=53.17-r1 <=53.17-r2',
+            features={native_renderer={plugins={['smooth-movement']={}}}}} or nil})
     if not in_fortress then return nil,'waiting_for_fortress' end
     local m,why=aw.tryMod(ID,1)
     if not m then return nil,'blocked',why end
+    if checks then
+        local ready,reason=m:canUse('native_renderer')
+        if not ready then return nil,'blocked',reason end
+    end
     local rt=host.runtime
     local bridge={}
     local group=aw.CLAIM_MANY_API==1 and {SLOT,'dwarf.smooth_movement'}

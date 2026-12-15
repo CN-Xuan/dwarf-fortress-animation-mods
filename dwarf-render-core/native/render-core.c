@@ -24,27 +24,14 @@
 #define MAX_PROXIES 4096
 #define MAX_SNAPSHOT 10000
 #define SNAPSHOT_TTL_MS 500
-#define STAGE_RVA 0x1ace0
-#define PROXY_RVA 0x1af60
-#define RENDER_RVA 0x1ccb0
-#define READABLE_RVA 0x1ff60
-#define MAIN_READABLE_RETURN_RVA 0x1cf69
-#define CONTEXT_RVA 0x1fc80
-/* DFHack 53.17-r1, Windows x64: instruction targets are unchanged from
- * 53.16-r3; the renderer references four relocated globals below. */
+#include "smooth-layout.h"
 #define VISUAL_CONTEXT_RVA 0x57080
 #define VIEWPORTS_RVA 0x57060
 #define HAS_CONTEXT_RVA 0x5747a
-#define CONTEXT_REVISION_RVA 0x57588
-#define PREVIOUS_VIEWPORT_RVA 0x57590
 #define WINDOW_Z_IMPORT_RVA 0x473d0
 #define VIEWPORT_STATE_STRIDE 152
-#define COPY_RVA 0x57560
-#define COPY_EX_RVA 0x57568
 #define TICK_RVA 0x47478
-#define TICK_CALL_RVA 0x1cd34
 #define TICK_EXPORT "?getTickCount@Process@DFHack@@QEAAIXZ"
-#define SUPPORTED_SHA256 "bb277c07f8c61168cfc0ecd8bb031925f016dc1df6f994f54baa24dfabe34f5a"
 #define RAMP_MOTION_FLAG UINT64_C(0x4000000000000000)
 #define STAIR_MOTION_FLAG UINT64_C(0x2000000000000000)
 #define RECOVERED_MOTION_FLAG UINT64_C(0x8000000000000000)
@@ -52,8 +39,6 @@
 #define STAIR_MOTION_KIND (RECOVERED_MOTION_FLAG | STAIR_MOTION_FLAG)
 #define RAMP_MOTION_KIND (RECOVERED_MOTION_FLAG | RAMP_MOTION_FLAG)
 #define STATIONARY_POSE_FLAG UINT64_C(0x1000000000000000)
-#define RAMP_REDRAW_GATE_RVA 0x1cfc4
-#define RAMP_REDRAW_RESUME_RVA 0x1d026
 
 typedef struct { float x,y,w,h; } FRect;
 typedef struct { float x,y; } FPoint;
@@ -932,8 +917,8 @@ static int live_signature(void *renderer,void *viewport,const Snapshot *s,ViewSi
 static void context_wrapper(void *renderer,void *viewport) {
     InterlockedIncrement64(&context_calls);
     uint8_t *base=(uint8_t *)smooth_module;
-    uint64_t revision=base ? *(uint64_t *)(base+CONTEXT_REVISION_RVA):0;
-    if (base && *(void **)(base+PREVIOUS_VIEWPORT_RVA)!=viewport &&
+    uint64_t revision=base ? *(uint64_t *)(base+active_layout->revision):0;
+    if (base && *(void **)(base+active_layout->previous_viewport)!=viewport &&
         InterlockedCompareExchange(&enabled,0,0) && render_bindings_ready() &&
         *(uint8_t *)(base+HAS_CONTEXT_RVA)) {
         AcquireSRWLockShared(&snapshot_lock);
@@ -941,7 +926,7 @@ static void context_wrapper(void *renderer,void *viewport) {
         if (s && now>=s->timestamp && now-s->timestamp<=SNAPSHOT_TTL_MS &&
             live_signature(renderer,viewport,s,&next)) {
             const uintptr_t *vector=(const uintptr_t *)(base+VIEWPORTS_RVA);
-            if (transfer_main_state((void **)(base+PREVIOUS_VIEWPORT_RVA),viewport,
+            if (transfer_main_state((void **)(base+active_layout->previous_viewport),viewport,
                     vector[0],vector[1],vector[2],revision,
                     (const ViewSignature *)(base+VISUAL_CONTEXT_RVA),&next))
                 InterlockedIncrement64(&continuity_rebinds);
@@ -949,7 +934,7 @@ static void context_wrapper(void *renderer,void *viewport) {
         ReleaseSRWLockShared(&snapshot_lock);
     }
     original_context(renderer,viewport);
-    if (base && revision!=*(uint64_t *)(base+CONTEXT_REVISION_RVA)) InterlockedIncrement64(&context_resets);
+    if (base && revision!=*(uint64_t *)(base+active_layout->revision)) InterlockedIncrement64(&context_resets);
 }
 static int valid_viewport_address(double address) {
     return isfinite(address) && address>0 && address<=9007199254740991.0 && floor(address)==address &&
@@ -1019,11 +1004,10 @@ static void proxy_wrapper(void *renderer,const void *proxy) {
 #include "continuity-cleanup.h"
 #include "facing-scan.h"
 
-static int hash_module(HMODULE module) {
-    static const uint8_t expected[32]={0xbb,0x27,0x7c,0x07,0xf8,0xc6,0x11,0x68,0xcf,0xc0,0xec,0xd8,0xbb,0x03,0x19,0x25,0xf0,0x16,0xdc,0x1d,0xf6,0xf9,0x94,0xf5,0x4b,0xaa,0x24,0xdf,0xab,0xe3,0x4f,0x5a};
+static const SmoothLayout *module_layout(HMODULE module) {
     wchar_t path[32768]; BCRYPT_ALG_HANDLE alg=NULL; BCRYPT_HASH_HANDLE hash=NULL;
     HANDLE file=INVALID_HANDLE_VALUE; uint8_t *object=NULL; uint8_t digest[32],buffer[65536];
-    DWORD object_size=0,got=0,bytes=0; int ok=0;
+    DWORD object_size=0,got=0,bytes=0; const SmoothLayout *layout=NULL;
     DWORD len=GetModuleFileNameW(module,path,32768);
     if (!len || len>=32768) goto done;
     file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
@@ -1037,58 +1021,62 @@ static int hash_module(HMODULE module) {
         if (BCryptHashData(hash,buffer,bytes,0)<0) goto done;
     }
     if (BCryptFinishHash(hash,digest,sizeof(digest),0)<0) goto done;
-    ok=!memcmp(digest,expected,sizeof(digest));
+    layout=layout_for_digest(digest);
 done:
     if (hash) BCryptDestroyHash(hash);
     if (alg) BCryptCloseAlgorithmProvider(alg,0);
     if (file!=INVALID_HANDLE_VALUE) CloseHandle(file);
-    free(object); return ok;
+    free(object); return layout;
 }
-static int tick_call_valid(HMODULE module) {
-    static const uint8_t call[]={0xff,0x15,0x3e,0xa7,0x02,0x00};
+static int tick_call_valid(HMODULE module, const SmoothLayout *layout) {
+    const uint8_t call[]={0xff,0x15,layout->tick_byte,0xa7,0x02,0x00};
     if (!module) return 0;
-    const uint8_t *address=(const uint8_t *)module+TICK_CALL_RVA;
+    const uint8_t *address=(const uint8_t *)module+layout->tick_call;
     return readable(address,sizeof(call)) && !memcmp(address,call,sizeof(call));
 }
 static int verify_module(HMODULE module) {
+    const SmoothLayout *layout=module_layout(module);
+    if (!layout || (active_layout && layout!=active_layout)) return 0;
+    static const uint8_t movement_bytes[]={0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,0x89,0x7c,0x24,0x20,0x41,0x54,0x41,0x55};
     static const uint8_t collect_bytes[]={0x48,0x8b,0xc4,0x44,0x88,0x48,0x20,0x4c,0x89,0x40,0x18,0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08};
     static const uint8_t stage_bytes[]={0x40,0x53,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x81,0xec,0x88,0,0,0,0x0f,0x29,0x74,0x24};
-    static const uint8_t proxy_bytes[]={0x48,0x83,0xec,0x78,0x0f,0x29,0x74,0x24,0x60,0x48,0x8b,0x05,0x90,0xc1,0x03,0,0x48,0x33,0xc4,0x48,0x89,0x44,0x24,0x50};
+    const uint8_t proxy_bytes[]={0x48,0x83,0xec,0x78,0x0f,0x29,0x74,0x24,0x60,0x48,0x8b,0x05,layout->proxy_byte,0xc1,0x03,0,0x48,0x33,0xc4,0x48,0x89,0x44,0x24,0x50};
     static const uint8_t context_bytes[]={0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,0x89,0x7c,0x24,0x20};
     static const uint8_t render_bytes[]={0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,0x89,0x7c,0x24,0x20,0x55,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57};
     static const uint8_t sync_bytes[]={0x48,0x8b,0xc4,0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48};
     static const uint8_t ratio_bytes[]={0x48,0x89,0x5c,0x24,0x18,0x89,0x54,0x24,0x10,0x48,0x89,0x4c,0x24,0x08,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41};
     static const uint8_t readable_bytes[]={0x48,0x81,0xec,0x88,0x01,0,0,0x48,0x85,0xc9,0x0f,0x84,0xc9,0,0,0};
-    static const uint8_t main_readable_call[]={0xe8,0xf7,0x2f,0,0,0x84,0xc0};
+    const uint8_t main_readable_call[]={0xe8,layout->readable_byte,0x2f,0,0,0x84,0xc0};
     static const uint8_t draw_all_bytes[]={0x48,0x89,0x5c,0x24,0x08,0x4c,0x89,0x44,0x24,0x18,0x48,0x89,0x54,0x24,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56};
     static const uint8_t redraw_tile_bytes[]={0x44,0x89,0x4c,0x24,0x20,0x44,0x89,0x44,0x24,0x18,0x48,0x89,0x4c,0x24,0x08,0x55,0x53,0x57,0x48,0x8b,0xec};
-    static const uint8_t ramp_gate_bytes[]={0x48,0x83,0x3d,0xbc,0xa4,0x03,0x00,0x00,0x75,0x58};
+    const uint8_t ramp_gate_bytes[]={0x48,0x83,0x3d,layout->ramp_byte,0xa4,0x03,0x00,0x00,0x75,0x58};
     static const uint8_t ramp_resume_bytes[]={0x4c,0x8d,0x44,0x24,0x70,0x49,0x8b,0xd5};
     uint8_t *base=(uint8_t *)module;
-    if(!readable(base+COLLECT_PROXIES_RVA,sizeof(collect_bytes)) || memcmp(base+COLLECT_PROXIES_RVA,collect_bytes,sizeof(collect_bytes)))return 0;
+    if(!readable(base+layout->movement,sizeof(movement_bytes)) || memcmp(base+layout->movement,movement_bytes,sizeof(movement_bytes)))return 0;
+    if(!readable(base+layout->collect,sizeof(collect_bytes)) || memcmp(base+layout->collect,collect_bytes,sizeof(collect_bytes)))return 0;
     if (!readable(base,sizeof(IMAGE_DOS_HEADER))) return 0;
     IMAGE_DOS_HEADER *dos=(IMAGE_DOS_HEADER *)base;
     if (dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<0 || dos->e_lfanew>1024*1024 ||
         !readable(base+dos->e_lfanew,sizeof(IMAGE_NT_HEADERS64))) return 0;
     IMAGE_NT_HEADERS64 *pe=(IMAGE_NT_HEADERS64 *)(base+dos->e_lfanew);
     if (pe->Signature!=IMAGE_NT_SIGNATURE || pe->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
-        pe->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC || pe->OptionalHeader.SizeOfImage<PREVIOUS_VIEWPORT_RVA+8 ||
-        !hash_module(module) || !readable(base+STAGE_RVA,sizeof(stage_bytes)) || !readable(base+PROXY_RVA,sizeof(proxy_bytes)) ||
-        !readable(base+CONTEXT_RVA,sizeof(context_bytes)) || memcmp(base+CONTEXT_RVA,context_bytes,sizeof(context_bytes)) ||
-        !readable(base+RENDER_RVA,sizeof(render_bytes)) || memcmp(base+RENDER_RVA,render_bytes,sizeof(render_bytes)) ||
-        !readable(base+SYNC_RVA,sizeof(sync_bytes)) || memcmp(base+SYNC_RVA,sync_bytes,sizeof(sync_bytes)) ||
-        !readable(base+SHIFT_RATIO_RVA,sizeof(ratio_bytes)) || memcmp(base+SHIFT_RATIO_RVA,ratio_bytes,sizeof(ratio_bytes)) ||
-        !readable(base+READABLE_RVA,sizeof(readable_bytes)) || memcmp(base+READABLE_RVA,readable_bytes,sizeof(readable_bytes)) ||
-        !readable(base+DRAW_ALL_RVA,sizeof(draw_all_bytes)) || memcmp(base+DRAW_ALL_RVA,draw_all_bytes,sizeof(draw_all_bytes)) ||
-        !readable(base+REDRAW_TILE_RVA,sizeof(redraw_tile_bytes)) || memcmp(base+REDRAW_TILE_RVA,redraw_tile_bytes,sizeof(redraw_tile_bytes)) ||
-        !readable(base+RAMP_REDRAW_GATE_RVA,sizeof(ramp_gate_bytes)) || memcmp(base+RAMP_REDRAW_GATE_RVA,ramp_gate_bytes,sizeof(ramp_gate_bytes)) ||
-        !readable(base+RAMP_REDRAW_RESUME_RVA,sizeof(ramp_resume_bytes)) || memcmp(base+RAMP_REDRAW_RESUME_RVA,ramp_resume_bytes,sizeof(ramp_resume_bytes)) ||
-        !readable(base+MAIN_READABLE_RETURN_RVA-5,sizeof(main_readable_call)) || memcmp(base+MAIN_READABLE_RETURN_RVA-5,main_readable_call,sizeof(main_readable_call)) ||
-        memcmp(base+STAGE_RVA,stage_bytes,sizeof(stage_bytes)) || memcmp(base+PROXY_RVA,proxy_bytes,sizeof(proxy_bytes)) ||
-        !readable(base+COPY_RVA,8) || !readable(base+COPY_EX_RVA,8) ||
-        !readable(base+TICK_RVA,8) || !tick_call_valid(module)) return 0;
-    copy_slot=(void **)(base+COPY_RVA); copy_ex_slot=(void **)(base+COPY_EX_RVA);
-    draw_all_address=base+DRAW_ALL_RVA;original_redraw_tile=(RedrawTileFn)(base+REDRAW_TILE_RVA);
+        pe->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC || pe->OptionalHeader.SizeOfImage<layout->previous_viewport+8 ||
+        !readable(base+layout->stage,sizeof(stage_bytes)) || !readable(base+layout->proxy,sizeof(proxy_bytes)) ||
+        !readable(base+layout->context,sizeof(context_bytes)) || memcmp(base+layout->context,context_bytes,sizeof(context_bytes)) ||
+        !readable(base+layout->render,sizeof(render_bytes)) || memcmp(base+layout->render,render_bytes,sizeof(render_bytes)) ||
+        !readable(base+layout->sync,sizeof(sync_bytes)) || memcmp(base+layout->sync,sync_bytes,sizeof(sync_bytes)) ||
+        !readable(base+layout->shift_ratio,sizeof(ratio_bytes)) || memcmp(base+layout->shift_ratio,ratio_bytes,sizeof(ratio_bytes)) ||
+        !readable(base+layout->readable_fn,sizeof(readable_bytes)) || memcmp(base+layout->readable_fn,readable_bytes,sizeof(readable_bytes)) ||
+        !readable(base+layout->draw_all,sizeof(draw_all_bytes)) || memcmp(base+layout->draw_all,draw_all_bytes,sizeof(draw_all_bytes)) ||
+        !readable(base+layout->redraw,sizeof(redraw_tile_bytes)) || memcmp(base+layout->redraw,redraw_tile_bytes,sizeof(redraw_tile_bytes)) ||
+        !readable(base+layout->ramp_gate,sizeof(ramp_gate_bytes)) || memcmp(base+layout->ramp_gate,ramp_gate_bytes,sizeof(ramp_gate_bytes)) ||
+        !readable(base+layout->ramp_resume,sizeof(ramp_resume_bytes)) || memcmp(base+layout->ramp_resume,ramp_resume_bytes,sizeof(ramp_resume_bytes)) ||
+        !readable(base+layout->readable_return-5,sizeof(main_readable_call)) || memcmp(base+layout->readable_return-5,main_readable_call,sizeof(main_readable_call)) ||
+        memcmp(base+layout->stage,stage_bytes,sizeof(stage_bytes)) || memcmp(base+layout->proxy,proxy_bytes,sizeof(proxy_bytes)) ||
+        !readable(base+layout->copy,8) || !readable(base+layout->copy_ex,8) ||
+        !readable(base+TICK_RVA,8) || !tick_call_valid(module,layout)) return 0;
+    copy_slot=(void **)(base+layout->copy); copy_ex_slot=(void **)(base+layout->copy_ex);
+    draw_all_address=base+layout->draw_all;original_redraw_tile=(RedrawTileFn)(base+layout->redraw);
     tick_slot=(void **)(base+TICK_RVA);
     original_copy=(CopyFn)*copy_slot; original_copy_ex=(CopyExFn)*copy_ex_slot; original_tick=(TickFn)*tick_slot;
     if (!executable((void *)original_copy) || !executable((void *)original_copy_ex) || !executable((void *)original_tick)) return 0;
@@ -1126,11 +1114,13 @@ static int verify_module(HMODULE module) {
     swing_destroy=(SwingDestroyFn)GetProcAddress(copy_owner,"SDL_DestroyTexture");
     if (!executable((void *)swing_create) || !executable((void *)swing_upload) ||
         !executable((void *)swing_blend) || !executable((void *)swing_destroy)) swing_create=NULL;
-    stage_address=base+STAGE_RVA; proxy_address=base+PROXY_RVA; context_address=base+CONTEXT_RVA;
-    render_address=base+RENDER_RVA; readable_address=base+READABLE_RVA;main_readable_return=base+MAIN_READABLE_RETURN_RVA;
-    collect_proxies_address=base+COLLECT_PROXIES_RVA;
-    ramp_redraw_address=base+RAMP_REDRAW_GATE_RVA;ramp_redraw_resume=base+RAMP_REDRAW_RESUME_RVA;
-    sync_address=base+SYNC_RVA;shift_ratio_address=base+SHIFT_RATIO_RVA;get_movement_address=base+GET_MOVEMENT_RVA;return 1;
+    stage_address=base+layout->stage; proxy_address=base+layout->proxy; context_address=base+layout->context;
+    render_address=base+layout->render; readable_address=base+layout->readable_fn;main_readable_return=base+layout->readable_return;
+    collect_proxies_address=base+layout->collect;
+    ramp_redraw_address=base+layout->ramp_gate;ramp_redraw_resume=base+layout->ramp_resume;
+    sync_address=base+layout->sync;shift_ratio_address=base+layout->shift_ratio;get_movement_address=base+layout->movement;
+    if (!active_layout) active_layout=layout;
+    return 1;
 }
 static int swap_slot(void **slot,void *expected,void *replacement) {
     DWORD previous=0; if (!slot || !VirtualProtect(slot,sizeof(*slot),PAGE_READWRITE,&previous)) return 0;
@@ -1169,7 +1159,7 @@ static int health_native(SlotState *copy,SlotState *copy_ex,SlotState *tick) {
     *tick=read_slot(tick_slot,(void *)original_tick,(void *)tick_wrapper);
     if (!hooks_attached) return 0;
     if (GetModuleHandleW(L"smooth-movement.plug.dll")!=smooth_module ||
-        !known_slot(*copy) || !known_slot(*copy_ex) || !bound_slot(*tick) || !tick_call_valid(smooth_module)) {
+        !known_slot(*copy) || !known_slot(*copy_ex) || !bound_slot(*tick) || !tick_call_valid(smooth_module,active_layout)) {
         InterlockedExchange(&restart_required,1); InterlockedExchange(&enabled,0);
         restore_slots();
         snprintf(error_text,sizeof(error_text),"Native binding changed; restart Dwarf Fortress before using " DRC_BINDING_LABEL " (slots %s/%s/%s)",slot_name(*copy),slot_name(*copy_ex),slot_name(*tick));
@@ -1274,7 +1264,7 @@ static int enable_native(int value) {
     if (!InterlockedCompareExchange(&installed,0,0)) { snprintf(error_text,sizeof(error_text),"Call install() before enabling"); return 0; }
     SlotState a,b,c;
     if (!health_native(&a,&b,&c)) return 0;
-    if (!hash_module(smooth_module)) {
+    if (!active_layout || module_layout(smooth_module)!=active_layout) {
         InterlockedExchange(&enabled,0); InterlockedExchange(&restart_required,1); restore_slots();
         snprintf(error_text,sizeof(error_text),"smooth-movement file changed or cannot be verified; restart with the supported binary"); return 0;
     }
@@ -1605,6 +1595,7 @@ static int status(lua_State *s) {
     uint64_t now=GetTickCount64();
     int is_installed=InterlockedCompareExchange(&installed,0,0),is_enabled=InterlockedCompareExchange(&enabled,0,0);
     int needs_restart=InterlockedCompareExchange(&restart_required,0,0),is_pinned=InterlockedCompareExchange(&module_pinned,0,0);
+    const SmoothLayout *verified=active_layout;
     int attached=hooks_attached;
     char message[sizeof(error_text)]; memcpy(message,error_text,sizeof(message));
     ReleaseSRWLockExclusive(&control_lock);
@@ -1614,7 +1605,8 @@ static int status(lua_State *s) {
     boolfield(s,"enabled",is_enabled);
     boolfield(s,"active",is_installed && is_enabled);
     strfield(s,"error",message); strfield(s,"version",DRC_VERSION);
-    strfield(s,"supported_sha256",SUPPORTED_SHA256);
+    strfield(s,"supported_sha256",verified ? verified->sha256 : "");
+    strfield(s,"plugin_build",verified ? verified->release : "unverified");
     boolfield(s,"viewport_guard",1);
     boolfield(s,"viewport_live_binding",1);
     boolfield(s,"viewport_continuity",1);
@@ -2246,8 +2238,31 @@ static int benchmark_engine(size_t count,int iterations) {
 #include "movement-continuity-tests.h"
 #include "facing-scan-tests.h"
 #include "work-poses-tests.h"
+static int layout_tests(void) {
+    uint8_t digest[32]={0};
+    int failures=layout_for_digest(digest)!=NULL;
+    for(size_t n=0;n<sizeof(smooth_builds)/sizeof(smooth_builds[0]);n++) {
+        const SmoothLayout *p=&smooth_builds[n];
+        for(int i=0;i<32;i++) {
+            unsigned value;
+            if(sscanf(p->sha256+2*i,"%2x",&value)!=1)return 1;
+            digest[i]=(uint8_t)value;
+        }
+        failures+=layout_for_digest(digest)!=p;
+        digest[31]^=1;
+        failures+=layout_for_digest(digest)!=NULL;
+        failures+=p->tick_call+6+0x2a700+p->tick_byte!=TICK_RVA;
+        failures+=p->readable_return+0x2f00+p->readable_byte!=p->readable_fn;
+        failures+=p->ramp_gate+10+0x58!=p->ramp_resume;
+        failures+=p->ramp_gate+8+0x3a400+p->ramp_byte!=0x57488;
+        failures+=p->copy==p->copy_ex || (p->copy&7) || (p->copy_ex&7);
+    }
+    printf("smooth-movement builds, unknown hashes and call targets: failures=%d\n",failures);
+    return failures;
+}
 int main(void) {
     int checks=0,failures=engine_self_test(&checks);
+    failures+=layout_tests();
     printf(DRC_SELFTEST_LABEL ": %d isolated checks; failures=%d\n",checks,failures);
     failures+=benchmark_engine(200,1000);
     failures+=benchmark_engine(MAX_PROXIES,100);

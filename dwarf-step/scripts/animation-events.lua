@@ -6,6 +6,29 @@ local life={'unit.eat.start','unit.eat.stop','unit.drink.start','unit.drink.stop
     'unit.sleep.start','unit.sleep.stop','unit.rest.start','unit.rest.stop'}
 local key='animation'
 
+-- AW may ship an ABI-compatible renderer for an explicitly tested host.
+-- A command-only approval never opens a DLL. Paths are fixed by the client.
+local providers={
+    actions='dwarf-actions-renderer.dll',
+    walking='dwarf-step-native.dll',
+}
+function renderer_path(kind)
+    local entry=dfhack.findScript('anvilweave')
+    if not entry or not providers[kind] then return end
+    local aw=reqscript('anvilweave')
+    if aw.API~=1 or aw.HOST_API~=1 or aw.COMPAT_API~=1 or
+            not aw.hostProfiles()['unit-renderer-v1'] or
+            not aw.probe{profile='unit-renderer-v1'}.ok or
+            not aw.probe{profile='smooth-movement'}.ok then return end
+    local base=entry:gsub('\\','/'):match('^(.*)/[^/]+$')
+    if not base then return end
+    local file=base..'/internal/anvilweave/unit-renderer-v1/'..providers[kind]
+    local f=io.open(file,'rb')
+    if not f then return end
+    f:close()
+    return file
+end
+
 local function motion(e)
     local p=e.to or e.position
     return {x=p.x,y=p.y,z=p.z,tick=e.tick,moving=e.moving,direction=e.direction}

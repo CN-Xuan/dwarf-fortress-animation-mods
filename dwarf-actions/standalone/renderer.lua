@@ -4,7 +4,35 @@
 local dll='/internal/dwarf-actions/dwarf-actions-renderer.dll'
 local state={active=false}
 
-local function path()
+function aw_path()
+    if not reqscript then return end
+    local ok,file=pcall(function()
+        return reqscript('internal/dwarf-actions/animation-events').renderer_path('actions')
+    end)
+    if ok then return file end
+end
+
+local function bundled()
+    local release=dfhack.getDFHackVersion()
+    return release=='53.17-r1' or release=='53.17-r2'
+end
+
+-- Both movement modes use this DLL. Refuse unreviewed builds before
+-- loading it, touching the plugin, or taking over standalone Walking.
+function supported()
+    local os_type=tostring(dfhack.getOSType()):lower()
+    local version,release=dfhack.getDFVersion(),dfhack.getDFHackVersion()
+    if (os_type=='windows' or os_type=='win32' or os_type=='win64')
+        and (version=='v0.53.17 win64 STEAM' or version=='53.17')
+        and (bundled() or aw_path()) then return true end
+    return false,'Dwarf Actions requires Windows DF 53.17 with DFHack 53.17-r1 or 53.17-r2. Detected '..
+        os_type..' '..tostring(version)..' '..tostring(release)..'.'
+end
+
+function path()
+    local provider=aw_path()
+    if provider then return provider end
+    if not bundled() then return end
     local script=dfhack.findScript('dwarf-actions')
     local directory=script and script:gsub('\\','/'):match('^(.*)/')
     return directory and directory..dll
@@ -71,6 +99,7 @@ end
 
 function native()
     if not state.native then
+        assert(supported())
         local open,err=package.loadlib(assert(path(),'Actions renderer path missing'),'luaopen_dwarf_actions_renderer')
         assert(open,err)
         local n=open()
@@ -83,15 +112,14 @@ function native()
     return state.native
 end
 
-function start(tick)
+function start(tick,version)
     if state.active then return state end
     local ok,why=pcall(function()
-        local version=dfhack.getDFVersion()
-        assert((version=='v0.53.17 win64 STEAM' or version=='53.17') and dfhack.getDFHackVersion()=='53.17-r1',
-            'Standalone Actions requires Windows DF 53.17 and DFHack 53.17-r1')
+        assert(supported())
         local renderer=df.global.enabler and df.global.enabler.renderer
         assert(renderer and tostring(renderer._type):find('renderer_2d',1,true),'Standalone Actions requires the SDL 2D renderer')
         local n=native()
+        assert(n.version==version,'Actions renderer version mismatch. Restart after updating.')
         if state.previous~=nil then stop() end
         state.previous=smooth_enabled()
         if not state.previous then command('enable','smooth-movement') end

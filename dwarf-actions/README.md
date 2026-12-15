@@ -1,18 +1,20 @@
-# Dwarf Actions 0.8.0
+# Dwarf Actions 0.8.1
 
 由月之神社同人社区开发维护。 [社团官网](https://byayoi.org/)
 
 <img src="preview.png" alt="Dwarf Actions" width="320">
 
-Windows x64，Steam 版 DF 53.17、DFHack 53.17-r1，SDL 2D 图形模式。关闭游戏，把 ZIP 解压到游戏的 `mods` 目录，确认 `mods/dwarf-actions/info.txt` 存在。完整重启后进入要塞，执行 `dwarf-actions status` 检查状态。内置 Walking，独立运行不需要额外 Mod。
+Windows x64，Steam 版 DF 53.17、DFHack 53.17-r1 或 53.17-r2，SDL 2D 图形模式。关闭游戏，把 ZIP 解压到游戏的 `mods` 目录，确认 `mods/dwarf-actions/info.txt` 存在。完整重启后进入要塞，执行 `dwarf-actions status` 检查状态。内置 Walking，独立运行不需要额外 Mod。
 
-安装 AnvilWeave 1.1.1 后，可在 `anvilweave ui features dwarf_actions_playtest` 管理总开关、内置步态、工作动画、战斗动画和说话动作。执行 `dwarf-actions anvilweave` 可重连。工具栏右键菜单和管理中心共用 `dfhack-config/dwarf-actions.json`。
+当前 AW 1.29 可协调绘制权。未来的 AW 若为当前环境提供已验证的同接口渲染器，Actions 会优先使用它。原生组件仍会校验 smooth-movement 文件。
+
+安装 AnvilWeave 1.1.1 或更高的 1.x 版本后，可在 `anvilweave ui features dwarf_actions_playtest` 管理总开关、内置步态、工作动画、战斗动画和说话动作。执行 `dwarf-actions anvilweave` 可重连。工具栏右键菜单和管理中心共用 `dfhack-config/dwarf-actions.json`。
 
 说话动作默认关闭。需要 DwarfTalk 0.70 的实时对白通知，使用 `dwarf-actions talk on` 开启。只对当前视野内站定的居民尝试播放一次轻微侧身。自言自语、重放旧记录、正在移动或已有优先动作时跳过。`dwarf-actions talk off` 随时关闭。
 
 ## 与 Walking 同装
 
-使用 AnvilWeave 1.1.1 时，Actions 以优先级 20 申请 `dwarf.pose`，独立 Walking 的优先级为 10。使用 AnvilWeave 1.2 时，Actions 和 Walking 0.2.13 一起申请 `dwarf.pose` 和 `dwarf.smooth_movement`，等待时不占其中任何一项。`dwarf-actions walk off` 切换到原版移动，Actions 仍负责其他动画。`dwarf-actions off` 停止整个渲染器，已启用的独立 Walking 才会接手。交接时保留 `dfhack-config/dwarf-step.json` 中的步幅、时长和朝向等偏好。
+使用 AnvilWeave 1.1.1 时，Actions 以优先级 20 申请 `dwarf.pose`，独立 Walking 的优先级为 10。使用 AnvilWeave 1.2 时，Actions 和 Walking 0.2.14 一起申请 `dwarf.pose` 和 `dwarf.smooth_movement`，等待时不占其中任何一项。`dwarf-actions walk off` 切换到原版移动，Actions 仍负责其他动画。`dwarf-actions off` 停止整个渲染器，已启用的独立 Walking 才会接手。交接时保留 `dfhack-config/dwarf-step.json` 中的步幅、时长和朝向等偏好。
 
 ## 可选的 AnvilWeave 1.2 行为事件
 

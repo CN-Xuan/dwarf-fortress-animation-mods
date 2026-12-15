@@ -8,7 +8,7 @@ local activity=reqscript('internal/dwarf-actions/activity')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.8.0'
+local VERSION='0.8.1'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end
@@ -65,6 +65,7 @@ function stop()
     if runtime.cooperation then runtime.cooperation.release() end
 end
 local function can_render()
+    if runtime.host_error then return false end
     if runtime.cooperation then return runtime.cooperation.acquire() end
     return runtime.aw_state~='blocked'
 end
@@ -535,6 +536,8 @@ OVERLAY_WIDGETS={whole=Whole,speed=Controls}
 local function connect()
     runtime.cooperation=nil
     walk_mode.bind(nil)
+    local supported,why=walk_mode.supported()
+    runtime.host_error=not supported and why or nil
     local ok,bridge,reason,detail=pcall(function()
         local module=reqscript('internal/dwarf-actions/anvilweave')
         return module.connect(_ENV,VERSION,walk_mode,
@@ -594,7 +597,7 @@ elseif not args[1] or args[1]=='status' then
         publishes=runtime.publishes,renderer=runtime.bridge and runtime.renderer_mode or nil,
         walk_mode=walk_mode.current(),walking=walk_mode.status(),settings=settings,
         anvilweave=cooperation_status(),gestures=runtime.gestures or 0,
-        waiting=runtime.waiting,error=runtime.error,
+        waiting=runtime.waiting,error=runtime.error or runtime.host_error,
         mining=runtime.mining or 'vanilla',work=runtime.work or 'auto',combat_hits=runtime.hits_confirmed,
         combat_misses=runtime.misses_confirmed,
         native=runtime.bridge and runtime.bridge.work_status() or nil})

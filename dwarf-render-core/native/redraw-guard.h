@@ -1,8 +1,6 @@
 /* Read-only views of the verified MSVC containers. Private trees are passed
  * only to const traversal functions; upstream never owns or frees our nodes.
  * No game buffers or upstream coverage containers are modified. */
-#define DRAW_ALL_RVA 0x1b0c0
-#define REDRAW_TILE_RVA 0x1c910
 #define VIEWPORT_RENDER_BYTES 192
 typedef struct DirtyNode {struct DirtyNode *left,*parent,*right;uint8_t color,nil;int16_t x,y;uint16_t padding;} DirtyNode;
 typedef struct {DirtyNode *head;size_t count;} DirtySet;

@@ -3,6 +3,7 @@ local root = ... or 'dwarf-actions'
 local function scenario(old)
     local owner = old and 'legacy'
     local native, renderer = {}, {}
+    function renderer.supported() return true end
     local api = {findScript=function(name)
         if name=='dwarf-actions' or old then return '/mods/'..name..'.lua' end
     end}
@@ -19,7 +20,8 @@ local function scenario(old)
         assert(not owner,'two renderers active')
         owner=name
     end
-    function renderer.start()
+    function renderer.start(_,version)
+        assert(version=='test')
         if renderer.fail then return nil,'DF start failed' end
         occupy('vanilla')
         return {native=native}
@@ -37,7 +39,7 @@ local function scenario(old)
         assert(path=='/mods/internal/dwarf-actions/walking.lua')
         return function(host)
             assert(host.renderer==renderer)
-            gait.runtime={native=native,generation=0}
+            gait.runtime={version=host.version,native=native,generation=0}
             function gait.enable_step()
                 occupy('walking')
                 gait.runtime.active=true
@@ -54,6 +56,10 @@ local function scenario(old)
     end
     assert(loadfile(root..'/shared/walk-mode.lua','t',env))()
     env.initialize('test')
+    renderer.supported=function() return false,'unsupported host' end
+    assert(not env.acquire(1,true) and not env.switch(1,false))
+    assert(not api.dwarf_actions_owns_walking and owner==(old and 'legacy'))
+    renderer.supported=function() return true end
     local instance,generation=env.acquire(1,true)
     if old and not old.ACTIONS_HANDOFF then
         assert(not instance and owner=='legacy')

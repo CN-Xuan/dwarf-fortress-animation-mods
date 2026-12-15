@@ -5,7 +5,6 @@
  * allocating MSVC containers or touching terrain, coverage, facing or history.
  * Never apply this shortcut to the main/movement-enabled path: our continuity
  * layer may recover movement that the upstream movement vector cannot see. */
-#define COLLECT_PROXIES_RVA 0x186e0
 typedef void *(*CollectProxiesFn)(void *,void *,const void *,uint8_t);
 static CollectProxiesFn original_collect_proxies;
 static void *collect_proxies_address;

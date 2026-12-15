@@ -1,5 +1,3 @@
-#define SYNC_RVA 0x1e3f0
-#define SHIFT_RATIO_RVA 0x1dc60
 typedef struct {const void *viewport;int16_t w,h;uint32_t padding;uint64_t revision;const int32_t *current[9],*previous[9];int16_t px,py;uint32_t tail;} PanInput;
 _Static_assert(sizeof(PanInput)==176 && offsetof(PanInput,previous)==96 && offsetof(PanInput,px)==168,"Verified viewport input ABI");
 typedef void (*SyncFn)(void *,const PanInput *);
