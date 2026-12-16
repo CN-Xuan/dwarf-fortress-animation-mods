@@ -146,6 +146,52 @@ static int frame_cache_fixture(void) {
     *(void **)(base+GPS_IMPORT_RVA)=(void *)1;FRAME_CHECK(!draw_render_frame(renderer,&use) && *(void **)(base+GPS_IMPORT_RVA)==(void *)1);*(void **)(base+GPS_IMPORT_RVA)=&real_gps;
     cache_fixture_drift=1;FRAME_CHECK(draw_render_frame(renderer,&use) && restart_required && *(void **)(base+GPS_IMPORT_RVA)==(void *)1);
     FRAME_CHECK(!memcmp(before_gps,gps,sizeof(gps)) && *(void **)(gps+0x18)==real_vp);
+    /* An open sky needs a freshly covered lower stack, never a replay. */
+    {
+        LowerFrame prior_lower[8];memcpy(prior_lower,lower_frames,sizeof(prior_lower));
+        memset(lower_frames,0,sizeof(lower_frames));
+        cache_fixture_drift=0;*(void **)(base+GPS_IMPORT_RVA)=&real_gps;
+        int32_t geometry[]={2,2,0,1,0,1},floor_bg[]={1,2,3,4},actors[]={0,0,17,0};
+        _Alignas(8) uint8_t floor_vp[VIEWPORT_BYTES]={1};
+        void *below=floor_vp,*planes[FRAME_ARRAYS]={0};planes[0]=floor_bg;planes[13]=actors;
+        memcpy(floor_vp+4,geometry,sizeof(geometry));memcpy(vp+4,geometry,sizeof(geometry));
+        memcpy(floor_vp+0x28,planes,sizeof(planes));memcpy(gps+0x20,&below,sizeof(below));
+        const char *row="42 1 0 1 0 3 100 -1 0 1\n";
+        Snapshot *moving=parse_snapshot(row,strlen(row));FRAME_CHECK(valid_lower_snapshot(moving));
+        if(moving){
+            s->floor_view_valid=1;s->view_x=x;s->view_y=y;s->view_z=z;
+            s->lower_mask=1;s->lower[0]=moving;moving->depth=1;
+            FRAME_CHECK(prepare_render_frame(renderer,s,&use) && use.fresh_capture &&
+                use.lower_cover==1 && use.lower_mask==1 && background_state(render_frame.viewport)==0);
+            int draws=cache_fixture_draws;
+            FRAME_CHECK(draw_render_frame(renderer,&use) && cache_fixture_draws==draws+1);
+            s->view_x=++x;
+            FRAME_CHECK(prepare_render_frame(renderer,s,&use) && use.camera_pan && use.lower_mask);
+            FRAME_CHECK(draw_render_frame(renderer,&use) && use.lower_mask && cache_fixture_draws==draws+2);
+            FRAME_CHECK(prepare_render_frame(renderer,s,&use));
+            actors[2]=20;
+            FRAME_CHECK(!draw_render_frame(renderer,&use) && use.visual_rejected);
+            actors[2]=17;
+            FRAME_CHECK(prepare_render_frame(renderer,s,&use));
+            floor_bg[3]=0;
+            FRAME_CHECK(!draw_render_frame(renderer,&use) && use.visual_rejected);
+            FRAME_CHECK(!prepare_render_frame(renderer,s,&use) && use.visual_rejected);
+            floor_bg[3]=4;actors[2]=0;
+            FRAME_CHECK(!prepare_render_frame(renderer,s,&use) && use.visual_rejected);
+            actors[2]=17;s->lower_mask=0;
+            FRAME_CHECK(!prepare_render_frame(renderer,s,&use));
+            s->lower_mask=1;s->view_z++;
+            FRAME_CHECK(!prepare_render_frame(renderer,s,&use));
+            s->view_z=z;
+            FRAME_CHECK(prepare_render_frame(renderer,s,&use));
+            ((int32_t *)arrays[0])[1]=77;
+            FRAME_CHECK(!draw_render_frame(renderer,&use) && use.visual_rejected && cache_fixture_draws==draws+2);
+            FRAME_CHECK(prepare_render_frame(renderer,s,&use) && !use.lower_cover && use.lower_mask);
+            free(moving);s->lower[0]=NULL;
+        }
+        for(int i=0;i<8;++i){free(lower_frames[i].storage);free(lower_frames[i].scratch);}
+        memcpy(lower_frames,prior_lower,sizeof(lower_frames));
+    }
     free(render_frame.terrain.work);free(render_frame.storage);free(render_frame.scratch);render_frame=prior_frame;smooth_module=prior_module;original_gps_import=prior_import;original_render=prior_render;
     InterlockedExchange(&frame_epoch,prior_epoch);InterlockedExchange(&enabled,0);InterlockedExchange(&restart_required,0);error_text[0]=0;
     cache_fixture_base=NULL;cache_fixture_snapshot=NULL;free(s);free(base);

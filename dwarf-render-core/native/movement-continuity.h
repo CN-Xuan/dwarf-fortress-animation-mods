@@ -1,6 +1,6 @@
-/* Main-view motion survives a brief visual-slot collision. Bind only a unique
- * visible texture to an independently observed, singly occupied citizen tile.
- * Never infer an actor's identity from an ambiguous shared cell or shared art. */
+/* Track main-view motion by actor ID. A unique visible texture may also carry
+ * a verified binding across a brief visual-slot collision. Shared art alone
+ * must never identify an actor. */
 #define MOTION_SLOTS 8192
 #ifdef DS_DESIGNATION_TRACE
 #include "designation-trace.h"
@@ -15,7 +15,7 @@ typedef struct {
     float initial_lean;
 } WalkingStep;
 typedef struct {
-    int32_t texpos,id,tx,ty,floor_serial;
+    int32_t texpos,id,tx,ty,floor_serial,pan;
     uint64_t seen;
     uint32_t start;
     FrameKey key;
@@ -24,9 +24,11 @@ typedef struct {
 } MotionTrack;
 static VisibleTexture visible_textures[MOTION_SLOTS];
 static MotionTrack motion_tracks[MOTION_SLOTS];
+static MotionTrack *texture_bindings[MOTION_SLOTS];
 static uint64_t recovered_motion_serial;
 static volatile LONG64 overlap_motion_recoveries,bubble_motion_followed,ambiguous_texture_skips;
 static volatile LONG64 camera_pan_actors_followed,camera_pan_unit_rebases;
+static volatile LONG64 camera_pan_smooth_moves,camera_pan_shared_moves;
 static volatile LONG64 walking_handoffs;
 static volatile LONG64 ramp_motion_starts,stair_motion_starts;
 static __thread const Snapshot *lower_collect_snapshot;
@@ -37,11 +39,12 @@ typedef struct {
     uint32_t start;
     int32_t id,texture,x,y;
     unsigned depth;
-    int rebased;
+    int32_t serial;
     MotionResult motion;
 } LowerMotion;
 static LowerMotion lower_motions[MOTION_SLOTS];
 static volatile LONG64 lower_pan_steps;
+static volatile LONG64 lower_step_starts,lower_creature_steps,lower_pet_steps,lower_smooth_steps,creature_floor_steps;
 /* Texture IDs are resolved by the official graphics API after map load. Never
  * guess that an arbitrary designation is a creature's foot status. */
 #define FOOT_STATUS_LIMIT 8
@@ -89,24 +92,50 @@ static int prepare_motion_textures(void){
     }
     use->motion_prepared=1;return 1;
 }
-static MotionTrack *motion_track(int32_t texture,int create){
+static MotionTrack *motion_track(int32_t id,int32_t texture,int create){
     MotionTrack *reuse=NULL;uint64_t now=GetTickCount64();
-    for(size_t j=0,i=motion_hash(texture);j<MOTION_SLOTS;++j,i=(i+1)&(MOTION_SLOTS-1)){
+    for(size_t j=0,i=motion_hash(id);j<MOTION_SLOTS;++j,i=(i+1)&(MOTION_SLOTS-1)){
         MotionTrack *t=motion_tracks+i;
-        if(t->texpos==texture)return t;
-        if(!t->texpos){if(create){t=reuse?reuse:t;*t=(MotionTrack){.texpos=texture};return t;}return NULL;}
+        if(!t->texpos){if(!reuse)reuse=t;break;}
+        if(t->id==id){
+            if(t->texpos==texture)return t;
+            reuse=t;break;
+        }
         if(!reuse && now>=t->seen && now-t->seen>5000)reuse=t;
     }
-    if(create && reuse){*reuse=(MotionTrack){.texpos=texture};return reuse;}
+    if(create && reuse){
+        MotionTrack **old=texture_bindings+motion_hash(reuse->texpos);
+        if(*old==reuse)*old=NULL;
+        *reuse=(MotionTrack){.texpos=texture,.id=id};return reuse;
+    }
     return NULL;
 }
-static int actor_occupancy(const Snapshot *actors,int x,int y,int32_t *id){
+/* A hash collision can only drop the optional overlap fallback. It cannot
+ * redirect a live track or associate a different texture with this actor. */
+static MotionTrack *bound_motion(int32_t texture){
+    MotionTrack *t=texture_bindings[motion_hash(texture)];
+    return t && t->texpos==texture?t:NULL;
+}
+static MotionTrack *bind_motion(int32_t id,const VisibleTexture *v){
+    MotionTrack *t=motion_track(id,v->texpos,1);
+    MotionTrack **binding=texture_bindings+motion_hash(v->texpos);
+    if(v->count==1)*binding=t;
+    else if(*binding && (*binding)->texpos==v->texpos)*binding=NULL;
+    return t;
+}
+static int actor_cell(const Snapshot *actors,int x,int y,const Unit **first){
     if(!actors)return -1;
     Unit key={.x=x,.y=y};size_t lo=0,hi=actors->count;
     while(lo<hi){size_t m=lo+(hi-lo)/2;if(unit_position_compare(actors->units+m,&key)<0)lo=m+1;else hi=m;}
     if(lo==actors->count || unit_position_compare(actors->units+lo,&key))return 0;
-    *id=actors->units[lo].id;
+    *first=actors->units+lo;
     return lo+1<actors->count && !unit_position_compare(actors->units+lo+1,&key)?2:1;
+}
+static int actor_occupancy(const Snapshot *actors,int x,int y,int32_t *id){
+    const Unit *first;
+    int count=actor_cell(actors,x,y,&first);
+    if(count>0)*id=first->id;
+    return count;
 }
 /* Require an exact, singly occupied cell for work. Walking can still use its
  * previous texture association when the moving actor crosses a crowded cell. */
@@ -181,7 +210,27 @@ static int resolve_visual_unit(const Snapshot *s,int32_t texture,int x,int y,Uni
     if(!prepare_motion_textures())return 0;
     VisibleTexture *v=visible_texture(texture);
     if(!v || v->count!=1){InterlockedIncrement64(&ambiguous_texture_skips);return 0;}
-    return tracked_unit(s,motion_track(texture,0),x,y,out);
+    return tracked_unit(s,bound_motion(texture),x,y,out);
+}
+/* An ordinary creature can have occupancy but no gait row. Synthesize only
+ * translation, and only from a single actor in the matching main viewport.
+ * Never feed this fallback into the pose, facing or rotation lookup. */
+static int resolve_motion_unit(int32_t texture,int x,int y,uint64_t now,Unit *out){
+    const Snapshot *s=snapshot_data;
+    if(!s || !actor_data || s->viewport_slot!=current_frame_use->authorized_slot ||
+       actor_data->viewport_slot!=s->viewport_slot || now<s->timestamp || now-s->timestamp>SNAPSHOT_TTL_MS ||
+       now<actor_data->timestamp || now-actor_data->timestamp>SNAPSHOT_TTL_MS)return 0;
+    if(!s->floor_view_valid)return !current_frame_use->camera_pan && resolve_visual_unit(s,texture,x,y,out);
+    if(s->view_x!=render_frame.key.x || s->view_y!=render_frame.key.y || s->view_z!=render_frame.key.z)return 0;
+    int32_t id;
+    if(actor_occupancy(actor_data,x,y,&id)!=1)
+        return !current_frame_use->camera_pan && resolve_visual_unit(s,texture,x,y,out);
+    const Unit *exact;
+    int count=actor_cell(s,x,y,&exact);
+    if(count==1 && exact->id==id){*out=*exact;return 1;}
+    if(count)return 0;
+    *out=(Unit){.id=id,.x=x,.y=y,.gait=SMOOTH_GAIT,.retarget_ok=1};
+    return 1;
 }
 /* A status glyph also belongs to prone/noncitizen actors. Keep a separate
  * identity binding so their original center motion is not replaced or leaned. */
@@ -236,7 +285,7 @@ static double tracked_lean(const WalkingStep *step,float progress){
 }
 static double walking_angle(const Snapshot *s,const Proxy *center,const Unit *unit,double amount,int *side){
     if(current_frame_use && !s->depth && !(center->movement_id&(RAMP_MOTION_FLAG|STAIR_MOTION_FLAG))){
-        const MotionTrack *track=motion_track(center->texpos,0);
+        const MotionTrack *track=motion_track(unit->id,center->texpos,0);
         uint64_t now=GetTickCount64();
         if(track && track->walking.side && track->id==unit->id && track->tx==center->tx && track->ty==center->ty &&
            track->motion.movement_id==center->movement_id && now>=track->seen && now-track->seen<=FRAME_TTL_MS &&
@@ -248,7 +297,7 @@ static double walking_angle(const Snapshot *s,const Proxy *center,const Unit *un
     return step_angle(center->progress,*side,amount);
 }
 static int start_walking_handoff(MotionTrack *track,const Unit *unit,int x,int y,uint32_t tick){
-    if(!track->walking.side || !track->motion.active || unit->gait==QUADRUPED_GAIT ||
+    if(!track->walking.side || !track->motion.active || unit->gait==QUADRUPED_GAIT || unit->gait==SMOOTH_GAIT ||
        abs(track->tx-x)>1 || abs(track->ty-y)>1 || (track->tx==x && track->ty==y))return 0;
     uint32_t elapsed=tick-track->start;
     float p=tracked_progress(track,tick);
@@ -274,7 +323,8 @@ static int start_walking_handoff(MotionTrack *track,const Unit *unit,int x,int y
  * upstream proxy pass handles coverage, fragments and status glyphs. */
 static int start_floor_motion(MotionTrack *track,MotionResult *out,const Unit *unit,
                               const Snapshot *s,int x,int y,int w,int h,uint32_t tick,uint64_t now){
-    if(!unit->floor_serial || track->floor_serial==unit->floor_serial || current_frame_use->foreground_transition)return 0;
+    if(!unit->floor_serial || (track->id==unit->id && track->floor_serial==unit->floor_serial) ||
+       current_frame_use->foreground_transition)return 0;
     if(x!=unit->x || y!=unit->y || !foot_actor_valid(actor_data,x,y) ||
        !s->floor_view_valid || s->view_x!=render_frame.key.x || s->view_y!=render_frame.key.y ||
        s->view_z!=render_frame.key.z)return 0;
@@ -302,6 +352,7 @@ static int start_floor_motion(MotionTrack *track,MotionResult *out,const Unit *u
         .movement_id=(stair?STAIR_MOTION_KIND:RAMP_MOTION_KIND)|++recovered_motion_serial};
     *out=track->motion;
     InterlockedIncrement64(stair?&stair_motion_starts:&ramp_motion_starts);
+    if(unit->gait!=DWARF_GAIT)InterlockedIncrement64(&creature_floor_steps);
     return 1;
 }
 static int recover_center_motion(MotionTrack *track,const MotionResult *raw,int x,int y,const Unit *unit,uint32_t now,MotionResult *out){
@@ -314,7 +365,7 @@ static int recover_center_motion(MotionTrack *track,const MotionResult *raw,int 
     if(same && start_walking_handoff(track,unit,x,y,now)){
         track->seen=real;*out=track->motion;return !raw->active;
     }
-    int side=unit->gait==QUADRUPED_GAIT?0:unit->side;
+    int side=unit->gait==QUADRUPED_GAIT || unit->gait==SMOOTH_GAIT?0:unit->side;
     if(same && side && track->walking.side && (track->tx!=x || track->ty!=y) &&
        abs(track->tx-x)<=1 && abs(track->ty-y)<=1 && (uint32_t)(now-track->start)<=140)side=-track->walking.side;
     if(same && (track->motion.movement_id>>63) && (track->tx!=x || track->ty!=y) &&
@@ -348,7 +399,7 @@ static int recover_center_motion(MotionTrack *track,const MotionResult *raw,int 
     }
     float sx=track->motion.sx+(track->tx-track->motion.sx)*p,sy=track->motion.sy+(track->ty-track->motion.sy)*p;
     float limit=unit->retarget_ok?4.01f:1.01f;
-    if(fabsf(x-sx)>limit || fabsf(y-sy)>limit){*track=(MotionTrack){.texpos=prior.texpos};return 0;}
+    if(fabsf(x-sx)>limit || fabsf(y-sy)>limit){*track=(MotionTrack){.texpos=prior.texpos,.id=unit->id,.floor_serial=prior.floor_serial};return 0;}
 #if DRC_ACTIONS /* profile */
     track->tx=x;track->ty=y;track->start=now;track->seen=real;
 #else /* DRC_ACTIONS */
@@ -358,49 +409,56 @@ static int recover_center_motion(MotionTrack *track,const MotionResult *raw,int 
     track->motion=(MotionResult){.active=1,.sx=sx,.sy=sy,.progress=0,.movement_id=UINT64_C(0x8000000000000000)|++recovered_motion_serial};
     *out=track->motion;return 1;
 }
-/* Store the previous source and destination in world coordinates. A pan may
- * invalidate the producer's history, but cannot change this actor's trajectory. */
+/* Lower planes have no reliable producer trajectory when zlevel is off.
+ * Lua supplies the observed step once, then repeats its serial for fragments
+ * and later frames. Keep the origin relative to the destination so neither
+ * a tile pan nor a fractional camera offset can become a second move. */
+static LowerMotion *lower_motion_slot(int32_t id,unsigned depth,uint64_t now){
+    size_t i=motion_hash((uint32_t)id+depth*257u);
+    LowerMotion *reuse=NULL;
+    for(int j=0;j<16;++j,i=(i+1)&(MOTION_SLOTS-1)){
+        LowerMotion *t=lower_motions+i;
+        if(t->id==id && t->depth==depth)return t;
+        if(!t->depth)return reuse?reuse:t;
+        if(!reuse && now>=t->seen && now-t->seen>FRAME_TTL_MS)reuse=t;
+    }
+    return reuse;
+}
 static void lower_center_motion(MotionResult *out,const Unit *u,int texture,unsigned depth,uint32_t tick){
-    const FrameKey *key=&render_frame.key;
-    LowerMotion *track=lower_motions+motion_hash((uint32_t)u->id+depth*257u);
-    FrameKey prior=track->view;
-    prior.x=key->x;prior.y=key->y;
+    *out=(MotionResult){.progress=1};
+    if(!u->floor_serial || !depth || depth>8 || !texture)return;
     uint64_t now=GetTickCount64();
-    int x=u->x+key->x,y=u->y+key->y;
-    int same=track->depth==depth && track->id==u->id && track->texture==texture &&
-        now>=track->seen && now-track->seen<=FRAME_TTL_MS && !memcmp(&prior,key,sizeof(prior));
-    int same_target=same && track->x==x && track->y==y;
-    int moved_camera=same && (track->view.x!=key->x || track->view.y!=key->y);
-    if(same_target && (moved_camera || track->rebased)){
-        *out=track->motion;
-        out->sx-=key->x;out->sy-=key->y;
-        out->progress=motion_progress(tick,track->start);
-        out->active=out->progress<1;
-        if(out->active)InterlockedIncrement64(&lower_pan_steps);
-        track->rebased=1;track->view=*key;track->seen=now;
-        return;
-    }
-    if(same && (moved_camera || (track->rebased && !out->active && motion_progress(tick,track->start)<1)) &&
-       abs(x-track->x)<=1 && abs(y-track->y)<=1){
-        float progress=motion_progress(tick,track->start);
-        float sx=track->motion.sx+(track->x-track->motion.sx)*progress;
-        float sy=track->motion.sy+(track->y-track->motion.sy)*progress;
-        float limit=u->retarget_ok?4.01f:1.01f;
-        if(fabsf(x-sx)<=limit && fabsf(y-sy)<=limit){
-            MotionResult motion={.active=1,.sx=sx,.sy=sy,.progress=0,
-                .movement_id=RECOVERED_MOTION_FLAG|++recovered_motion_serial};
-            *track=(LowerMotion){.view=*key,.seen=now,.start=tick,.id=u->id,.texture=texture,
-                .x=x,.y=y,.depth=depth,.rebased=1,.motion=motion};
-            *out=motion;out->sx-=key->x;out->sy-=key->y;
-            return;
+    const FrameKey *key=&render_frame.key;
+    LowerMotion *t=lower_motion_slot(u->id,depth,now);
+    if(!t)return;
+    int bound=t->depth==depth && t->id==u->id && t->view.epoch==key->epoch;
+    int same=bound && t->texture==texture && now>=t->seen && now-t->seen<=FRAME_TTL_MS &&
+        t->view.z==key->z && t->view.zoom==key->zoom && t->view.sw==key->sw && t->view.sh==key->sh &&
+        !memcmp(t->view.view,key->view,sizeof(key->view));
+    int64_t dx=(int64_t)t->view.x+t->x-key->x-u->x,dy=(int64_t)t->view.y+t->y-key->y-u->y;
+    if(bound && t->serial==u->floor_serial){
+        if(!same || dx || dy)return;
+    }else{
+        float sx=u->floor_dx,sy=u->floor_dy;
+        if(same && dx==u->floor_dx && dy==u->floor_dy){
+            float left=1-motion_progress(tick,t->start);
+            float x=sx+t->motion.sx*left,y=sy+t->motion.sy*left;
+            float limit=u->retarget_ok?4.01f:1.01f;
+            if(fabsf(x)<=limit && fabsf(y)<=limit){sx=x;sy=y;}
         }
+        *t=(LowerMotion){.start=tick,.id=u->id,.texture=texture,.depth=depth,.serial=u->floor_serial,
+            .motion={.sx=sx,.sy=sy,.movement_id=RECOVERED_MOTION_FLAG|++recovered_motion_serial}};
+        InterlockedIncrement64(&lower_step_starts);
+        if(u->gait!=DWARF_GAIT)InterlockedIncrement64(&lower_creature_steps);
+        if(u->gait==QUADRUPED_GAIT)InterlockedIncrement64(&lower_pet_steps);
+        if(u->gait==SMOOTH_GAIT)InterlockedIncrement64(&lower_smooth_steps);
     }
-    if(!out->active)return;
-    if(moved_camera){*out=(MotionResult){.progress=1};return;}
-    uint32_t start=same_target && track->motion.movement_id==out->movement_id?track->start:motion_start(tick,out->progress);
-    MotionResult world=*out;world.sx+=key->x;world.sy+=key->y;
-    *track=(LowerMotion){.view=*key,.seen=now,.start=start,.id=u->id,.texture=texture,
-        .x=x,.y=y,.depth=depth,.motion=world};
+    t->view=*key;t->seen=now;t->x=u->x;t->y=u->y;
+    float p=motion_progress(tick,t->start);
+    if(p>=1)return;
+    *out=t->motion;out->sx+=u->x;out->sy+=u->y;
+    out->progress=p;out->active=1;
+    if(current_frame_use && current_frame_use->camera_pan)InterlockedIncrement64(&lower_pan_steps);
 }
 /* The lower collector borrows its depth's snapshot under snapshot_lock. */
 static MotionResult *lower_movement(void *manager,MotionResult *out,const void *vp,uint8_t layer,int x,int y){
@@ -420,9 +478,8 @@ static MotionResult *lower_movement(void *manager,MotionResult *out,const void *
     int cx=x+ax,cy=y+ay;Unit unit;
     if(cx<0 || cy<0 || cx>=w || cy>=h || !centers[(size_t)cx*h+cy] ||
        !find_unit(lower_collect_snapshot,cx,cy,&unit))goto skip;
-    if(layer!=1){
-        original_get_movement(manager,out,vp,1,cx,cy);
-    }
+    int sx=cx+unit.floor_dx,sy=cy+unit.floor_dy;
+    if(sx<0 || sy<0 || sx>=w || sy>=h)goto skip;
     lower_center_motion(out,&unit,centers[(size_t)cx*h+cy],lower_collect_snapshot->depth,*(uint32_t *)manager);
     if(layer!=1 && out->active){out->sx-=ax;out->sy-=ay;out->inherited=layer==8?0:1;}
     return out;
@@ -437,14 +494,14 @@ static void pan_unit_motion(MotionTrack *track,const Unit *unit,int x,int y,uint
         track->key.epoch==key->epoch && track->key.z==key->z && track->key.zoom==key->zoom &&
         track->key.sw==key->sw && track->key.sh==key->sh && !memcmp(track->key.view,key->view,sizeof(key->view));
     int64_t dx=same?(int64_t)track->key.x-key->x:0,dy=same?(int64_t)track->key.y-key->y:0;
-    if(same && (llabs(dx)>512 || llabs(dy)>512 ||
+    if(same && ((unit->floor_serial && track->floor_serial!=unit->floor_serial) ||
+       llabs(dx)>512 || llabs(dy)>512 ||
        llabs((int64_t)track->tx+dx-x)>1 || llabs((int64_t)track->ty+dy-y)>1))same=0;
     *out=(MotionResult){.sx=(float)x,.sy=(float)y,.progress=1};
     if(!track)return;
     if(!same){
-        int32_t texture=track->texpos;
-        *track=(MotionTrack){.texpos=texture,.id=unit->id,.tx=x,.ty=y,.seen=now,.key=*key,.motion=*out,
-            .walking={.side=unit->side}};
+        *track=(MotionTrack){.texpos=track->texpos,.id=unit->id,.tx=x,.ty=y,.seen=now,.key=*key,
+            .motion=*out,.floor_serial=track->floor_serial,.pan=1};
         return;
     }
     if(memcmp(&track->key,key,sizeof(*key))){
@@ -454,11 +511,39 @@ static void pan_unit_motion(MotionTrack *track,const Unit *unit,int x,int y,uint
     }
     MotionResult empty={.progress=1};
     recover_center_motion(track,&empty,x,y,unit,tick,out);
+    track->pan=1;
     InterlockedIncrement64(&camera_pan_actors_followed);
 }
+/* DFHack owns ordinary movement outside pans. Remember the source and tick
+ * without replacing its result, so a drag can start half-way through a step.
+ * Discard out-of-range producer offsets as a future pan source. */
+static void remember_smooth_motion(MotionTrack *t,const MotionResult *raw,int x,int y,uint32_t tick,uint64_t now){
+    int moving=raw->active && raw->progress>=0 && raw->progress<1 &&
+        fabsf(raw->sx-x)<=1.75f && fabsf(raw->sy-y)<=1.75f;
+    if(moving && (!t->motion.active || t->motion.movement_id!=raw->movement_id || t->tx!=x || t->ty!=y ||
+        now<t->seen || now-t->seen>FRAME_TTL_MS || memcmp(&t->key,&render_frame.key,sizeof(FrameKey))))
+        t->start=motion_start(tick,raw->progress);
+    t->motion=moving?*raw:(MotionResult){.sx=(float)x,.sy=(float)y,.progress=1};
+    t->walking=(WalkingStep){0};t->tx=x;t->ty=y;t->seen=now;t->key=render_frame.key;
+}
+/* After release the producer can report the camera delta for the current
+ * destination. Finish this exact step, including a floor event whose gait
+ * row disappeared, then let the next real destination use the producer. */
+static int finishing_main_motion(const MotionTrack *t){
+    return t && (t->pan || (t->motion.movement_id&(STAIR_MOTION_FLAG|RAMP_MOTION_FLAG)));
+}
+static int finish_main_motion(MotionTrack *t,int x,int y,uint32_t tick,uint64_t now,MotionResult *out){
+    if(!finishing_main_motion(t))return 0;
+    if(t->tx!=x || t->ty!=y || now<t->seen || now-t->seen>FRAME_TTL_MS ||
+       memcmp(&t->key,&render_frame.key,sizeof(FrameKey))){t->pan=0;return 0;}
+    *out=t->motion;
+    if(out->active){out->progress=tracked_progress(t,tick);out->active=out->progress<1;}
+    t->seen=now;
+    return 1;
+}
 static MotionResult *get_walking_movement(void *manager,MotionResult *out,const void *vp,uint8_t layer,int x,int y){
-    original_get_movement(manager,out,vp,layer,x,y);
     if(lower_collect_snapshot && vp==lower_collect_viewport)return lower_movement(manager,out,vp,layer,x,y);
+    original_get_movement(manager,out,vp,layer,x,y);
     if(!current_frame_use || vp!=render_frame.viewport || manager!=(uint8_t *)smooth_module+0x57050 || !InterlockedCompareExchange(&enabled,0,0) || !render_bindings_ready())return out;
     if(current_frame_use->camera_pan && current_frame_use->foreground_transition){
         if(out->active)InterlockedIncrement64(&camera_pan_moves_suppressed);
@@ -470,7 +555,10 @@ static MotionResult *get_walking_movement(void *manager,MotionResult *out,const 
 #ifdef DS_STATUS_MOTION_TRACE
         trace_status_motion(out,manager,0,x,y);
 #endif
-        if(!prepare_motion_textures())return out;
+        if(!prepare_motion_textures()){
+            if(current_frame_use->camera_pan)*out=(MotionResult){.progress=1};
+            return out;
+        }
         int w=*(int32_t *)(render_frame.viewport+4),h=*(int32_t *)(render_frame.viewport+8);
         if(x<0 || y<0 || x>=w || y>=h)return out;
         int32_t tex=((int32_t *)render_frame.arrays[13])[x*h+y];VisibleTexture *v=visible_texture(tex);
@@ -481,11 +569,16 @@ static MotionResult *get_walking_movement(void *manager,MotionResult *out,const 
             ReleaseSRWLockShared(&snapshot_lock);
             return out;
         }
-        int valid=snapshot_data && actor_data && now>=snapshot_data->timestamp && now-snapshot_data->timestamp<=SNAPSHOT_TTL_MS && resolve_visual_unit(snapshot_data,tex,x,y,&unit);
+        int valid=resolve_motion_unit(tex,x,y,now,&unit);
+        uint32_t tick=*(uint32_t *)manager;
         if(current_frame_use->camera_pan){
-            valid=valid && snapshot_data->floor_view_valid && snapshot_data->view_x==render_frame.key.x &&
-                snapshot_data->view_y==render_frame.key.y && snapshot_data->view_z==render_frame.key.z;
-            if(valid)pan_unit_motion(v->count==1?motion_track(tex,1):NULL,&unit,x,y,*(uint32_t *)manager,now,out);
+            MotionTrack *t=valid?bind_motion(unit.id,v):NULL;
+            if(t){
+                if(!start_floor_motion(t,out,&unit,snapshot_data,x,y,w,h,tick,now))
+                    pan_unit_motion(t,&unit,x,y,tick,now,out);
+                if(out->active && unit.gait==SMOOTH_GAIT)InterlockedIncrement64(&camera_pan_smooth_moves);
+                if(out->active && v->count>1)InterlockedIncrement64(&camera_pan_shared_moves);
+            }
             else{if(out->active)InterlockedIncrement64(&camera_pan_moves_suppressed);*out=(MotionResult){.progress=1};}
             ReleaseSRWLockShared(&snapshot_lock);
             return out;
@@ -499,9 +592,12 @@ static MotionResult *get_walking_movement(void *manager,MotionResult *out,const 
                 return out;
             }
         }
-        if(valid){MotionTrack *t=v->count==1?motion_track(tex,1):NULL;uint32_t tick=*(uint32_t *)manager;
+        if(valid){MotionTrack *t=bind_motion(unit.id,v);
             if(t && !start_floor_motion(t,out,&unit,snapshot_data,x,y,w,h,tick,now) &&
-               recover_center_motion(t,out,x,y,&unit,tick,out))InterlockedIncrement64(&overlap_motion_recoveries);
+               !finish_main_motion(t,x,y,tick,now,out)){
+                if(unit.gait==SMOOTH_GAIT)remember_smooth_motion(t,out,x,y,tick,now);
+                else if(recover_center_motion(t,out,x,y,&unit,tick,out))InterlockedIncrement64(&overlap_motion_recoveries);
+            }
             apply_stationary_pose(out,&unit,x,y);
         }
         ReleaseSRWLockShared(&snapshot_lock);
@@ -537,17 +633,27 @@ static MotionResult *get_walking_movement(void *manager,MotionResult *out,const 
         ReleaseSRWLockShared(&snapshot_lock);
         return out;
     }
-    int valid;
+    int valid,follow=current_frame_use->camera_pan;
     if(foot || head)valid=resolve_status_actor(tex,cx,cy);
-    else valid=matching_combat_pose(tex,cx,cy) || resolve_visual_unit(snapshot_data,tex,cx,cy,&unit);
+    else if(matching_combat_pose(tex,cx,cy))valid=1;
+    else{
+        valid=resolve_motion_unit(tex,cx,cy,GetTickCount64(),&unit);
+        if(valid && !follow){
+            follow=unit.floor_serial || finishing_main_motion(motion_track(unit.id,tex,0));
+            if(unit.gait==SMOOTH_GAIT && !follow)valid=0; /* Preserve ordinary producer fragments. */
+        }
+    }
     ReleaseSRWLockShared(&snapshot_lock);
-    if(!valid)return out;
+    if(!valid){
+        if(current_frame_use->camera_pan)*out=(MotionResult){.progress=1};
+        return out;
+    }
     MotionResult center;get_walking_movement(manager,&center,vp,1,cx,cy);
     if(center.active && (layer!=8 || !(center.movement_id&STATIONARY_POSE_FLAG))){
         *out=center;out->sx-=ax;out->sy-=ay;out->inherited=layer==8?0:1;
         if(layer==8)InterlockedIncrement64(foot?&foot_status_followed:&bubble_motion_followed);
     }
-    else if(layer==8)*out=(MotionResult){.progress=1};
+    else if(layer==8 || follow)*out=(MotionResult){.progress=1};
     return out;
 }
 

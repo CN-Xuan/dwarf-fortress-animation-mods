@@ -1,8 +1,12 @@
-# Dwarf Walking 0.2.14
+# Dwarf Walking 0.2.15
 
 由月之神社同人社区开发维护。 [社团官网](https://byayoi.org/)
 
 <img src="preview.png" alt="Dwarf Walking" width="320">
+
+按住鼠标中键拖动画面时，普通动物会继续平滑移动，猫狗会小跳，双足类人生物会交替迈步。可见下层、坡道和相连楼梯也支持这些动作。多个生物挤在同一格、画面被遮挡或切换观察楼层时，无法确认路径的动作会跳过。
+
+`dwarf-walking creatures off` 关闭其他类人生物的迈步和猫狗的小跳，保留基础平滑移动。`dwarf-walking lower off` 关闭可见下层动画。
 
 适用于 Windows x64、Steam DF 53.17 和 SDL 2D。关闭游戏，将 ZIP 解压到游戏的 mods 目录，确认存在 `mods/dwarf-walking/info.txt`。已通过创意工坊订阅的玩家请等待 Steam 下载完成，避免同时安装两份。完整重启 DFHack，进入要塞后用 `dwarf-walking status` 检查 `renderer_mode`。
 

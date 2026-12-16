@@ -17,10 +17,11 @@ typedef struct {uint8_t view[24];int32_t x,y,z,zoom,ox,oy,sw,sh;LONG epoch;} Fra
 typedef struct {
     FrameKey key;uint64_t timestamp,camera_until;int valid,history_armed,history_ready,pan_sync_active,pan_label_valid,pan_label_x,pan_label_y;size_t capacity,scratch_capacity;
     TerrainShift terrain;
+    int lower_only;
     uint8_t *storage,*scratch;void *arrays[FRAME_ARRAYS];
     _Alignas(8) uint8_t viewport[VIEWPORT_BYTES],gps[GPS_RENDER_BYTES];
 } RenderFrame;
-typedef struct {const void *const *authorized_slot;void **import_slot;void *original_import;int fresh_capture,pan_sync_seen,visual_rejected,foreground_transition,camera_pan,motion_prepared,ramp_redraw,work_redraw;unsigned lower_mask;} FrameUse;
+typedef struct {const void *const *authorized_slot;void **import_slot;void *original_import;int fresh_capture,pan_sync_seen,visual_rejected,foreground_transition,camera_pan,motion_prepared,ramp_redraw,work_redraw;unsigned lower_mask,lower_cover;} FrameUse;
 static RenderFrame render_frame;
 static void *frame_gps_pointer=render_frame.gps;
 static __thread FrameUse *current_frame_use;
@@ -43,15 +44,17 @@ static int frame_geometry_matches(const void *vp,const RenderFrame *f){
     return readable(vp,VIEWPORT_BYTES) && (*(const uint8_t *)vp&1) &&
         !memcmp((const uint8_t *)vp+4,f->key.view,sizeof(f->key.view));
 }
-static int frame_visual_matches(const void *vp,const RenderFrame *f,size_t n) {
+static int visual_layers_match(const void *vp,void *const *owned,size_t n) {
     static const int visual[]={14,13,12,22,21,20,10,9,23};
-    if(!frame_geometry_matches(vp,f))return 0;
     for(size_t j=0;j<sizeof(visual)/sizeof(*visual);++j){
         int i=visual[j];const void *source;memcpy(&source,(const uint8_t *)vp+0x28+i*8,8);
-        if(!source!=!f->arrays[i])return 0;
-        if(source && (!readable(source,n*4) || memcmp(source,f->arrays[i],n*4)))return 0;
+        if(!source!=!owned[i])return 0;
+        if(source && (!readable(source,n*4) || memcmp(source,owned[i],n*4)))return 0;
     }
     return 1;
+}
+static int frame_visual_matches(const void *vp,const RenderFrame *f,size_t n) {
+    return frame_geometry_matches(vp,f) && visual_layers_match(vp,f->arrays,n);
 }
 static size_t frame_array_width(int i){return i==1 || i==6 || i==26 || i==31 ? 8:i>=50 ? 2:4;}
 #include "copy-blocks.h"
@@ -64,7 +67,7 @@ static int import_coordinate(uint8_t *base,size_t rva,int32_t *out) {
     const int32_t *value=*(const int32_t *const *)global;if(!readable(value,4))return 0;
     *out=*value;return 1;
 }
-static int capture_frame_buffers(RenderFrame *f,void *vp,size_t n,const FrameKey *key) {
+static int capture_frame_buffers(RenderFrame *f,void *vp,size_t n,const FrameKey *key,int lower_only) {
     void *source[FRAME_ARRAYS],*owned[FRAME_ARRAYS];uint8_t header[VIEWPORT_BYTES];
     memcpy(header,vp,sizeof(header));memcpy(source,header+0x28,sizeof(source));
     size_t bytes=0;for(int i=0;i<FRAME_ARRAYS;++i){size_t part=n*frame_array_width(i);if(source[i]){if(!readable(source[i],part))FRAME_CAPTURE_FAIL(100+i);bytes+=part;}}
@@ -73,7 +76,7 @@ static int capture_frame_buffers(RenderFrame *f,void *vp,size_t n,const FrameKey
     size_t at=0;for(int i=0;i<FRAME_ARRAYS;++i){size_t part=n*frame_array_width(i);owned[i]=source[i]?f->scratch+at:NULL;if(source[i]){copy_frame_array(owned[i],source[i],part,initialized);at+=part;}}
     /* A producer can retire the source during capture. Commit only a complete
      * same-geometry copy; keep the previous complete frame on any failure. */
-    if(background_state(vp)!=1)FRAME_CAPTURE_FAIL(300);
+    if(background_state(vp)!=(lower_only?0:1))FRAME_CAPTURE_FAIL(300);
     if(memcmp((uint8_t *)vp+4,key->view,sizeof(key->view)))FRAME_CAPTURE_FAIL(301);
     if(memcmp((uint8_t *)vp+0x28,source,sizeof(source)))FRAME_CAPTURE_FAIL(302);
     /* Pair successive complete captures, including a camera that has never
@@ -97,7 +100,8 @@ static int capture_frame_buffers(RenderFrame *f,void *vp,size_t n,const FrameKey
         ReleaseSRWLockShared(&clock_lock);
     }
 #endif /* DRC_ACTIONS */
-    int compatible=f->valid && now>=f->timestamp && now-f->timestamp<=FRAME_TTL_MS && !memcmp(&comparable,&f->key,sizeof(comparable));
+    int compatible=f->valid && !lower_only && !f->lower_only && now>=f->timestamp &&
+        now-f->timestamp<=FRAME_TTL_MS && !memcmp(&comparable,&f->key,sizeof(comparable));
     int32_t w,h;memcpy(&w,header+4,4);memcpy(&h,header+8,4);
     int64_t panx=(int64_t)key->x-f->key.x,pany=(int64_t)key->y-f->key.y;
     if(panx>w/2 || panx<-(w/2) || pany>h/2 || pany<-(h/2))compatible=0;
@@ -127,7 +131,8 @@ static int capture_frame_buffers(RenderFrame *f,void *vp,size_t n,const FrameKey
     uint8_t *old=f->storage;size_t old_capacity=f->capacity;
     f->storage=f->scratch;f->capacity=f->scratch_capacity;f->scratch=old;f->scratch_capacity=old_capacity;
     memcpy(f->arrays,owned,sizeof(owned));memcpy(f->viewport,header,sizeof(header));
-    f->key=*key;f->timestamp=GetTickCount64();f->valid=1;InterlockedIncrement64(&frame_captures);return 1;
+    f->key=*key;f->timestamp=GetTickCount64();f->valid=1;f->lower_only=lower_only;
+    InterlockedIncrement64(&frame_captures);return 1;
 }
 #include "lower-frame.h"
 /* Callers hold snapshot_lock. A depth may animate only from the owned copy
@@ -184,10 +189,13 @@ static int prepare_render_frame(void *renderer,const Snapshot *s,FrameUse *use) 
     /* Private regression only: withhold completed copies for 160ms/second. */
     allow_capture=GetTickCount64()%1000>=160;
 #endif
-    int captured=ready==1 && allow_capture && capture_frame_buffers(&render_frame,vp,(size_t)x*y,&key);
+    int same_view=s->floor_view_valid && s->view_x==key.x && s->view_y==key.y && s->view_z==key.z;
+    int lower_only=ready==0 && same_view && s->lower_mask;
+    int captured=(ready==1 || lower_only) && allow_capture &&
+        capture_frame_buffers(&render_frame,vp,(size_t)x*y,&key,lower_only);
     if(*(void **)(gps+0x18)!=vp)InterlockedIncrement64(&capture_slot_drift);
     if(!captured){
-        if(ready<0 || !render_frame.valid || now<render_frame.timestamp || now-render_frame.timestamp>FRAME_TTL_MS || memcmp(&key,&render_frame.key,sizeof(key))){InterlockedIncrement64(&frame_cache_misses);return 0;}
+        if(ready<0 || render_frame.lower_only || !render_frame.valid || now<render_frame.timestamp || now-render_frame.timestamp>FRAME_TTL_MS || memcmp(&key,&render_frame.key,sizeof(key))){InterlockedIncrement64(&frame_cache_misses);return 0;}
         /* Empty background does not imply unchanged foreground: the engine
          * can already have moved a creature. Never repaint its old location
          * over the newer game frame, even when the cached terrain is valid. */
@@ -206,11 +214,19 @@ static int prepare_render_frame(void *renderer,const Snapshot *s,FrameUse *use) 
     memcpy(render_frame.gps,gps,GPS_RENDER_BYTES);void *shadow=render_frame.viewport;memcpy(render_frame.gps+0x18,&shadow,8);
     unsigned fresh_lower=prepare_lower_frames(gps,vp,&key,captured);
     int transition=use->foreground_transition;
-    int same_view=s->floor_view_valid && s->view_x==key.x && s->view_y==key.y && s->view_z==key.z;
+    unsigned moving=same_view?visible_lower_steps(s,fresh_lower,x,y):0;
+    unsigned cover=0;
+    if(render_frame.lower_only){
+        /* An open sky viewport is indistinguishable from a producer gap
+         * until a fresh lower stack proves every clipped tile can repaint. */
+        if(!moving || !(cover=lower_cover_mask(fresh_lower,x,y))){
+            use->visual_rejected=1;return 0;
+        }
+    }
     *use=(FrameUse){.authorized_slot=s->viewport_slot,.import_slot=slot,.original_import=global,.fresh_capture=captured,
         .foreground_transition=transition,.camera_pan=render_frame.camera_until>now,.ramp_redraw=same_view && s->floor_step_count,
         .work_redraw=same_view && work_view_ready(key.x,key.y,key.z,now),
-        .lower_mask=same_view?visible_lower_steps(s,fresh_lower,x,y):0};return 1;
+        .lower_mask=moving,.lower_cover=cover};return 1;
 }
 static int draw_render_frame(void *renderer,FrameUse *use) {
     void *live=NULL,*vp=NULL;
@@ -230,6 +246,8 @@ static int draw_render_frame(void *renderer,FrameUse *use) {
         use->foreground_transition=1;
 #endif
     }
+    if(use->lower_cover && (use->foreground_transition || background_state(vp)!=0 ||
+        background_state(render_frame.viewport)!=0)){use->visual_rejected=1;return 0;}
     for(int i=0;i<8;++i){
         const void *owned;memcpy(&owned,render_frame.gps+0x20+i*8,8);
         const LowerFrame *f=lower_frames+i;
@@ -238,8 +256,15 @@ static int draw_render_frame(void *renderer,FrameUse *use) {
         if(source!=f->source || !readable(source,VIEWPORT_BYTES) || !(*(const uint8_t *)source&1)){
             use->visual_rejected=1;return 0;
         }
+        if((use->lower_cover&(1u<<i)) && (!lower_background_matches(source,f) ||
+           !lower_visual_matches(source,f))){use->visual_rejected=1;return 0;}
+        if(((use->lower_mask&~use->lower_cover)&(1u<<i)) && !lower_visual_matches(source,f))
+            use->lower_mask&=~(1u<<i);
     }
-    if(use->foreground_transition || use->camera_pan)use->lower_mask=0;
+    if(use->lower_cover && !use->lower_mask){use->visual_rejected=1;return 0;}
+    /* Only freshly captured planes matching this exact camera can enter
+     * lower_mask. A pan by itself does not invalidate those planes. */
+    if(use->foreground_transition)use->lower_mask=0;
     if(!swap_slot(use->import_slot,use->original_import,&frame_gps_pointer)){InterlockedIncrement64(&frame_import_failures);return 0;}
     FrameUse *previous=current_frame_use;current_frame_use=use;
     int drawn=cleanup_render_footprints(renderer,use);

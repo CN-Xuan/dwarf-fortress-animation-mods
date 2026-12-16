@@ -1,6 +1,6 @@
 # Optional native rendering through AnvilWeave
 
-Dwarf Actions 0.8.1 and Dwarf Walking 0.2.14 include native support for Windows x64, Steam DF 53.17, DFHack 53.17-r1 and 53.17-r2, SDL 2D. Existing AW 1.29 installations keep using the bundled renderers. Updating AW alone cannot retrofit older animation clients.
+Dwarf Actions 0.8.2 and Dwarf Walking 0.2.15 include native support for Windows x64, Steam DF 53.17, DFHack 53.17-r1 and 53.17-r2, SDL 2D. Existing AW 1.29 installations keep using the bundled renderers. Updating AW alone cannot retrofit older animation clients.
 
 ## Contract for AW maintainers
 
@@ -18,8 +18,8 @@ The script copies the two binaries and license notices into `scripts_modinstalle
 
 | File | Lua entry point | Client version |
 | --- | --- | --- |
-| `dwarf-actions-renderer.dll` | `luaopen_dwarf_actions_renderer` | 0.8.1 |
-| `dwarf-step-native.dll` | `luaopen_dwarf_step_native` | 0.2.14 |
+| `dwarf-actions-renderer.dll` | `luaopen_dwarf_actions_renderer` | 0.8.2 |
+| `dwarf-step-native.dll` | `luaopen_dwarf_step_native` | 0.2.15 |
 
 Test each proposed host in a private copy. For example, the following entry in AW's `host-policies.lua` was tested alongside the existing smooth-movement profile.
 

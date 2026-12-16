@@ -50,7 +50,7 @@ typedef void (*ContextFn)(void *,void *);
 typedef void (*RenderFn)(void *);
 typedef unsigned char (*ReadableFn)(void *);
 typedef uint32_t (*TickFn)(void *);
-enum CreatureGait { DWARF_GAIT, HUMANOID_GAIT, QUADRUPED_GAIT };
+enum CreatureGait { DWARF_GAIT, HUMANOID_GAIT, QUADRUPED_GAIT, SMOOTH_GAIT };
 typedef struct { int32_t id,x,y,side,retarget_ok,gait,lean_percent,floor_dx,floor_dy,floor_serial,stair_direction; } Unit;
 typedef struct { uint32_t real,visual,remainder,duration; int anchored; } VisualClock;
 typedef struct Snapshot {
@@ -276,19 +276,22 @@ static Snapshot *parse_snapshot(const char *text,size_t length) {
         }
         if (p<finish) {
             if (*p++!=' ' || !parse_integer(&p,finish,&u.gait)) goto invalid;
-            if (u.gait==DWARF_GAIT) {
-                int32_t *floor_fields[]={&u.lean_percent,&u.floor_dx,&u.floor_dy,&u.floor_serial};
+            if (u.gait<DWARF_GAIT || u.gait>SMOOTH_GAIT) goto invalid;
+            if (p<finish) {
+                if (*p++!=' ' || !parse_integer(&p,finish,&u.lean_percent) ||
+                    u.lean_percent<(u.gait==HUMANOID_GAIT?45:100) || u.lean_percent>100) goto invalid;
+            }
+            if (p<finish) {
+                int32_t *floor_fields[]={&u.floor_dx,&u.floor_dy,&u.floor_serial};
                 for(size_t i=0;i<sizeof(floor_fields)/sizeof(*floor_fields);++i)
                     if(p==finish || *p++!=' ' || !parse_integer(&p,finish,floor_fields[i])) goto invalid;
-                if(u.lean_percent!=100 || u.floor_serial<=0 || u.floor_dx< -2 || u.floor_dx>2 ||
+                if(u.floor_serial<=0 || u.floor_dx< -2 || u.floor_dx>2 ||
                    u.floor_dy< -2 || u.floor_dy>2) goto invalid;
                 if(p<finish){
                     if(*p++!=' ' || !parse_integer(&p,finish,&u.stair_direction) || u.floor_dx || u.floor_dy ||
                        (u.stair_direction!=1 && u.stair_direction!=-1))goto invalid;
                 }else if(!u.floor_dx && !u.floor_dy)goto invalid;
-            } else if (u.gait!=HUMANOID_GAIT && u.gait!=QUADRUPED_GAIT) goto invalid;
-            else if (p<finish && (*p++!=' ' || !parse_integer(&p,finish,&u.lean_percent) ||
-                      u.gait!=HUMANOID_GAIT || u.lean_percent<45 || u.lean_percent>100)) goto invalid;
+            } else if (u.gait!=HUMANOID_GAIT && (u.gait!=QUADRUPED_GAIT || u.lean_percent)) goto invalid;
         }
         if (p!=finish || u.id<0 || u.x<-32768 || u.x>32767 || u.y<-32768 || u.y>32767 ||
             (u.side!=-1 && u.side!=1) || (u.retarget_ok!=0 && u.retarget_ok!=1)) goto invalid;
@@ -303,6 +306,17 @@ static Snapshot *parse_snapshot(const char *text,size_t length) {
     next->timestamp=GetTickCount64(); return next;
 invalid:
     free(next); return NULL;
+}
+/* Only observed adjacent moves belong to a lower plane. A floor arrival
+ * (including a zero-XY stair) must be handled by the main viewport. */
+static int valid_lower_snapshot(const Snapshot *s) {
+    if (!s || s->floor_step_count!=s->count) return 0;
+    for (size_t i=0;i<s->count;++i) {
+        const Unit *u=s->units+i;
+        if (u->stair_direction || abs(u->floor_dx)>1 || abs(u->floor_dy)>1 ||
+            (!u->floor_dx && !u->floor_dy)) return 0;
+    }
+    return 1;
 }
 #include "swing-render.h"
 #include "work-poses.h"
@@ -530,7 +544,7 @@ static int prepare_draws(Context *ctx,const Proxy *proxies,size_t count,int ox,i
             }
         }
         else if (!DRC_ACTIONS && u.gait==QUADRUPED_GAIT) d->lift=quadruped_lift(center->progress,tile,degrees);
-        else if (!DRC_ACTIONS) {
+        else if (!DRC_ACTIONS && u.gait!=SMOOTH_GAIT) {
             double amount=u.lean_percent ? degrees*u.lean_percent/100.0 : degrees;
             if((center->movement_id&MOTION_KIND_MASK)==STAIR_MOTION_KIND) amount*=0.55;
             d->angle=walking_angle(s,center,&u,amount,&d->side);
@@ -794,7 +808,8 @@ static unsigned char guard_main_readability(void *vp,const void *caller,unsigned
          * entry check. Validate that exact argument at its existing early-out,
          * after synchronization and before any coverage is cleared. Other
          * viewport_readable callers retain the original semantics. */
-        if (background_state(vp)!=1) {
+        if (background_state(vp)!=1 && !(current_frame_use && current_frame_use->lower_cover &&
+            current_frame_use->lower_mask && current_frame_use->fresh_capture && vp==render_frame.viewport)) {
             InterlockedIncrement64(&late_empty_frames_skipped);
             return 0;
         }
@@ -1373,7 +1388,7 @@ static int snapshot(lua_State *s) {
     for(int i=0;i<top-7;++i){
         size_t bytes=0;const char *wire=L.tolstring(s,8+i,&bytes);
         Snapshot *lower=parse_snapshot(wire,bytes);
-        if(!lower || lower->floor_step_count){
+        if(!valid_lower_snapshot(lower)){
             free(lower);free_snapshot(next);free(actors);snprintf(error_text,sizeof(error_text),"Invalid lower viewport snapshot");return finish_result(s,0);
         }
         if(!lower->count){free(lower);continue;}
@@ -1639,6 +1654,8 @@ static int status(lua_State *s) {
     intfield(s,"camera_pan_moves_suppressed",InterlockedCompareExchange64(&camera_pan_moves_suppressed,0,0));
     intfield(s,"camera_pan_actors_followed",InterlockedCompareExchange64(&camera_pan_actors_followed,0,0));
     intfield(s,"camera_pan_unit_rebases",InterlockedCompareExchange64(&camera_pan_unit_rebases,0,0));
+    intfield(s,"camera_pan_smooth_moves",InterlockedCompareExchange64(&camera_pan_smooth_moves,0,0));
+    intfield(s,"camera_pan_shared_moves",InterlockedCompareExchange64(&camera_pan_shared_moves,0,0));
     intfield(s,"frame_captures",InterlockedCompareExchange64(&frame_captures,0,0));
     intfield(s,"frame_replays",InterlockedCompareExchange64(&frame_replays,0,0));
     intfield(s,"replay_visual_drift",InterlockedCompareExchange64(&replay_visual_drift,0,0));
@@ -1705,6 +1722,11 @@ static int status(lua_State *s) {
     intfield(s,"stair_motion_starts",InterlockedCompareExchange64(&stair_motion_starts,0,0));
     intfield(s,"lower_rotations",InterlockedCompareExchange64(&lower_rotations,0,0));
     intfield(s,"lower_pan_steps",InterlockedCompareExchange64(&lower_pan_steps,0,0));
+    intfield(s,"lower_step_starts",InterlockedCompareExchange64(&lower_step_starts,0,0));
+    intfield(s,"lower_creature_steps",InterlockedCompareExchange64(&lower_creature_steps,0,0));
+    intfield(s,"lower_pet_steps",InterlockedCompareExchange64(&lower_pet_steps,0,0));
+    intfield(s,"lower_smooth_steps",InterlockedCompareExchange64(&lower_smooth_steps,0,0));
+    intfield(s,"creature_floor_steps",InterlockedCompareExchange64(&creature_floor_steps,0,0));
     intfield(s,"hop_bubble_draws",InterlockedCompareExchange64(&hop_bubble_draws,0,0));
     intfield(s,"lower_depth_mask",InterlockedCompareExchange64(&lower_depth_mask,0,0));
     intfield(s,"quadruped_hops",InterlockedCompareExchange64(&quadruped_hops,0,0));
@@ -1827,6 +1849,17 @@ static int engine_self_test(int *checks) {
     free(creatures);
     const char *bad_gait="10 1 2 -1 0 3\n";
     CHECK(!parse_snapshot(bad_gait,strlen(bad_gait)));
+    const char *bad_events[]={"10 1 2 -1 0 4 100 -1 0 1\n","10 1 2 -1 0 2 57 -1 0 1\n",
+        "10 1 2 -1 0 3 100 -1 0 0\n","10 1 2 -1 0 1 44 0 0 7 1\n","10 1 2 -1 0 3 100 0 0 7\n",
+        "10 1 2 -1 0 2 100 1 0 7 -1\n","10 1 2 -1 0 1 100 -1 0\n"};
+    for(size_t i=0;i<sizeof(bad_events)/sizeof(*bad_events);++i)
+        CHECK(!parse_snapshot(bad_events[i],strlen(bad_events[i])));
+    const char *main_only[]={"10 1 2 -1 0 1 77 0 -2 2\n","10 1 2 -1 0 3 100 0 0 7 -1\n",
+        "10 1 2 -1 0 2 100 0 0 8 1\n","10 1 2 -1 0 2\n","10 1 2 -1 0\n"};
+    for(size_t i=0;i<sizeof(main_only)/sizeof(*main_only);++i){
+        Snapshot *rows=parse_snapshot(main_only[i],strlen(main_only[i]));
+        CHECK(rows && !valid_lower_snapshot(rows));free(rows);
+    }
     const char *scaled_wire="10 1 2 -1 0 1 57\n";
     Snapshot *scaled=parse_snapshot(scaled_wire,strlen(scaled_wire));
     CHECK(scaled && find_unit(scaled,1,2,&u) && u.lean_percent==57);

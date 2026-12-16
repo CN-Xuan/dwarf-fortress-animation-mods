@@ -8,7 +8,7 @@ local activity=reqscript('internal/dwarf-actions/activity')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.8.1'
+local VERSION='0.8.2'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end

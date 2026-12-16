@@ -17,7 +17,13 @@ static int lower_frame_tests(void){
     LOWER_CHECK(!memcmp(unchanged,vp,sizeof(vp)));
     const int32_t *copy;memcpy(&copy,(uint8_t *)owned+0x28,8);
     LOWER_CHECK(copy!=bg && copy[0]==1 && copy[3]==4);
-    Snapshot *main=parse_snapshot("",0),*below=parse_snapshot("42 0 0 1\n",9);
+    LOWER_CHECK(lower_visual_matches(vp,lower_frames));
+    LOWER_CHECK(lower_cover_mask(1,2,2)==1 && lower_background_matches(vp,lower_frames));
+    LOWER_CHECK(!lower_cover_mask(0,2,2)); /* Never rely on a stale copy. */
+    bg[3]=0;LOWER_CHECK(!lower_background_matches(vp,lower_frames));bg[3]=4;
+    center[0]=999;LOWER_CHECK(!lower_visual_matches(vp,lower_frames));center[0]=5;
+    const char *row="42 0 0 1 0 3 100 1 0 1\n";
+    Snapshot *main=parse_snapshot("",0),*below=parse_snapshot(row,strlen(row));
     LOWER_CHECK(main && below);
     if(main && below){
         main->floor_view_valid=1;main->view_z=key.z;main->lower_mask=1;main->lower[0]=below;
@@ -57,6 +63,7 @@ static int lower_frame_tests(void){
     int32_t clip=1;memcpy(vp+12,&clip,4);
     LOWER_CHECK(capture_lower_frame(lower_frames,vp,&key));
     LOWER_CHECK(*(int32_t *)(lower_frames[0].viewport+12)==1);
+    LOWER_CHECK(!lower_cover_mask(1,2,2)); /* Lower clipping leaves a hole. */
     uint16_t narrow[4]={9,10,11,12};arrays[13]=NULL;arrays[51]=narrow;
     memcpy(vp+0x28,arrays,sizeof(arrays));LOWER_CHECK(capture_lower_frame(lower_frames,vp,&key));
     void *compacted[FRAME_ARRAYS];memcpy(compacted,lower_frames[0].viewport+0x28,sizeof(compacted));

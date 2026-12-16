@@ -46,7 +46,7 @@ units[3].pos.x=14
 env.update_snapshot()
 assert(main:find('1 -4 2 -1 0\n',1,true) and main:find('6 23 2 -1 0\n',1,true))
 assert(env.runtime.units[2].floor_step.stair==1)
-assert(lower=='3 4 2 -1 0\n')
+assert(lower=='3 4 2 -1 0 0 100 -1 0 2\n')
 g.window_x=75
 g.window_y=75
 env.update_snapshot()

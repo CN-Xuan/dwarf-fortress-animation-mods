@@ -88,7 +88,7 @@ local function sandbox(options)
             if fs[a]==nil or fs[b]~=nil then return nil,'rename collision' end
             fs[b]=fs[a];fs[a]=nil;return true
         end}
-    env.df={tiletype_shape={FLOOR=1,RAMP=2,RAMP_TOP=3,STAIR_UP=4,STAIR_DOWN=5,STAIR_UPDOWN=6},sizeof=function(obj)return 128,obj=='main_slot' and 8192 or 4096 end,global={gps={main_viewport={},_field=function()return 'main_slot'end},window_x=0,window_y=0,window_z=3,enabler={renderer={_type='renderer_2d'}},
+    env.df={tiletype_shape={EMPTY=0,FLOOR=1,RAMP=2,RAMP_TOP=3,STAIR_UP=4,STAIR_DOWN=5,STAIR_UPDOWN=6},sizeof=function(obj)return 128,obj=='main_slot' and 8192 or 4096 end,global={gps={main_viewport={},_field=function()return 'main_slot'end},window_x=0,window_y=0,window_z=3,enabler={renderer={_type='renderer_2d'}},
         world={raws={creatures={all={[0]={creature_id='DWARF'},[1]={creature_id='HUMAN'}}}}}}}
     env.dfhack={onStateChange={},getDFPath=function()return 'C:/qa'end,
         maps={getTileType=function()return nil end},
@@ -266,12 +266,13 @@ case('per-unit alternation and camera movement',function()
 end)
 local tested_version=sandbox().env.get_status().version
 local stable_patch=tonumber(tested_version:match('^0%.2%.(%d+)$'))
+local lower_events=stable_patch and stable_patch>=15
 local audit_fixes=(stable_patch and stable_patch>=6) or tested_version=='0.2.6-fix.1'
     or tested_version=='0.2.7-gait.1' or tested_version=='0.2.7-far.2'
 local creatures_default_on=tested_version=='0.2.5' or audit_fixes
 local lower_build=tested_version=='0.2.4-lower.1' or tested_version=='0.2.4' or creatures_default_on
 if tested_version=='0.2.4-ramp.1' or tested_version=='0.2.4-stairs.1' or lower_build then
-case('ramp events require verified terrain, an upright actor and the same view',function()
+case('ramp events require verified terrain, an upright actor and the same viewed floor',function()
     local m=sandbox{occupancy_snapshot=true}
     local e,u=m.env,m.citizens[1]
     e.df.tiletype={attrs={{shape=1},{shape=2},{shape=3}}}
@@ -297,7 +298,10 @@ case('ramp events require verified terrain, an upright actor and the same view',
     move(10,3)
     check(m.rows=='42 10 20 1 1 0 100 1 0 2\n' and m.ramp_view[3]==3,'descent continues alternation')
     e.df.global.window_x=1;e.update_snapshot()
-    check(not m.ramp_view,'pan revokes a pending event')
+    if lower_events then
+        check(m.ramp_view and m.ramp_view[1]==1 and m.rows=='42 9 20 1 1 0 100 1 0 2\n',
+            'pan preserves and reprojects a pending ramp arrival')
+    else check(not m.ramp_view,'pan revokes a pending event') end
     move(11,4)
     e.df.global.window_z=4;e.update_snapshot()
     check(not m.ramp_view,'switching to the destination after crossing does not replay the step')
@@ -360,7 +364,8 @@ case('only moving and unambiguous units enter the matching lower viewport snapsh
     check(e.enable_step() and e.get_status().lower,'lower steps default on')
     check(#m.lower_rows==0,'stationary lower levels do not request interpolation')
     u.pos.x=11;v.pos.x=11;e.update_snapshot()
-    check(m.rows=='' and m.lower_rows[1]=='42 11 20 -1 0\n' and m.lower_rows[2]=='43 11 20 -1 0\n',
+    check(m.rows=='' and m.lower_rows[1]==(lower_events and '42 11 20 -1 0 0 100 -1 0 1\n' or '42 11 20 -1 0\n')
+        and m.lower_rows[2]==(lower_events and '43 11 20 -1 0 0 100 -1 0 2\n' or '43 11 20 -1 0\n'),
         'same projected coordinate kept in separate depths')
     gps.lower_viewport[0].flag.active=false;e.update_snapshot()
     check(m.lower_rows[1]=='' and m.lower_rows[2]:find('43',1,true),'inactive depth does not animate')
@@ -370,7 +375,8 @@ case('only moving and unambiguous units enter the matching lower viewport snapsh
     check(m.lower_rows[2] and #m.lower_rows[2]>0,'separation restores lower motion')
     e.df.global.window_x=1;e.update_snapshot()
     if audit_fixes then
-        check(m.lower_rows[2]=='43 11 20 1 1\n','same-level pan reprojects pending lower movement')
+        check(m.lower_rows[2]==(lower_events and '43 11 20 1 1 0 100 -1 0 3\n' or '43 11 20 1 1\n'),
+            'same-level pan reprojects pending lower movement')
         e.df.global.window_z=2;e.update_snapshot()
         check(#m.lower_rows==0,'floor changes discard pending lower movement')
         e.df.global.window_z=3;e.update_snapshot()
@@ -387,6 +393,161 @@ case('only moving and unambiguous units enter the matching lower viewport snapsh
         and status.creatures,'old settings acquire the default without changing saved choices')
     local reopened=sandbox{fs=m.files}
     check(not reopened.env.get_status().lower,'lower off survives a process reload')
+end)
+end
+
+if lower_events then
+local function creature_scene()
+    local m=sandbox{occupancy_snapshot=true,lower_steps=true}
+    m.map=true
+    local e=m.env
+    local function vp() return {flag={active=true},dim_x=30,dim_y=30} end
+    e.df.global.gps.main_viewport=vp()
+    e.df.global.gps.lower_viewport={[0]=vp(),[7]=vp()}
+    e.df.global.window_z=10
+    e.df.tiletype={attrs={[0]={shape=0},{shape=1},{shape=2},{shape=3},{shape=4},{shape=5},{shape=6}}}
+    e.dfhack.maps.getTileType=function(p)
+        if p.z==9 and p.x==16 then return 2 end
+        if p.z==10 and p.x==16 then return 3 end
+        if p.z==9 or p.z==10 or p.z==11 then return p.x==17 and 1 or 6 end
+        return 1
+    end
+    local raws=e.df.global.world.raws.creatures.all
+    raws[2]={creature_id='CAT'};raws[3]={creature_id='DOG'};raws[4]={creature_id='COW'}
+    raws[5]={creature_id='DWARF',caste={{misc={adult_size=6000}}}}
+    local function actor(id,race,x,z)
+        return {id=id,race=race,pos={x=x,y=20,z=z},flags1={},flags2={}}
+    end
+    local human,cat,dog,cow=actor(91,1,10,9),actor(92,2,12,9),actor(93,3,14,9),actor(94,4,16,9)
+    human.body={body_plan={body_parts={{flags={HEAD=true}},{flags={UPPERBODY=true}},
+        {flags={LOWERBODY=true}},{flags={STANCE=true}},{flags={STANCE=true}},
+        {flags={GRASP=true}},{flags={GRASP=true}}}},size_info={length_base=520}}
+    m.citizens={human,cat,dog,cow}
+    return m,e,human,cat,dog,cow
+end
+
+case('lower creatures retain their own origin, gait and serial while panning',function()
+    local m,e,human,cat,dog,cow=creature_scene()
+    cow.pos.z=2
+    check(e.enable_step() and #m.lower_rows==0,'no stationary animal snapshots')
+    for _,u in ipairs(m.citizens) do u.pos.x=u.pos.x+1;u.pos.y=19 end
+    e.update_snapshot()
+    check(m.rows=='' and m.actors=='' and e.get_status().snapshot_lower_units==4,'only lower rows are present')
+    check(m.lower_rows[1]=='91 11 19 -1 0 1 57 -1 1 1\n92 13 19 -1 0 2 100 -1 1 2\n93 15 19 -1 0 2 100 -1 1 3\n',
+        'tall humanoid lean and pet hops carry source deltas')
+    check(m.lower_rows[2]=='' and m.lower_rows[8]=='94 17 19 -1 0 3 100 -1 1 4\n','deep ordinary animal is smooth only')
+    local start=m.clock
+    for dx=1,4 do
+        e.df.global.window_x=dx;e.df.global.window_y=dx+1;e.update_snapshot()
+        check(m.lower_rows[1]:find(('92 %d %d -1 0 2 100 -1 1 2\n'):format(13-dx,18-dx),1,true),
+            'pan reprojects cat without replay')
+        check(m.lower_rows[8]==('94 %d %d -1 0 3 100 -1 1 4\n'):format(17-dx,18-dx),
+            'pan reprojects smooth creature without replay')
+    end
+    cow.pos.y=20;e.update_snapshot()
+    check(m.lower_rows[8]=='94 13 15 1 1 3 100 0 -1 5\n','new confirmed step receives a fresh serial')
+    m.clock=start+399;e.update_snapshot()
+    check(m.lower_rows[1]=='' and m.lower_rows[8]~='','events expire independently at 400 ms')
+    cow.pos.x=20;e.update_snapshot()
+    check(#m.lower_rows==0,'large displacement cancels a pending animal step')
+    check(e.set_creatures(false),'disable extra poses')
+    e.update_snapshot()
+    for _,u in ipairs(m.citizens) do u.pos.x=u.pos.x-1 end
+    e.update_snapshot()
+    check(m.lower_rows[1]=='91 6 14 -1 0 3 100 1 0 6\n92 8 14 -1 0 3 100 1 0 7\n93 10 14 -1 0 3 100 1 0 8\n',
+        'creatures off preserves smooth movement without extra poses')
+    check(e.set_lower(false),'disable lower floor')
+    cow.pos.x=18;e.update_snapshot()
+    check(#m.lower_rows==0 and not e.runtime.sampling_cache.smooth[94],'lower off drops deep records')
+end)
+
+case('creatures arrive on connected stairs and ramps with the correct gait',function()
+    local m,e,human,cat,dog,cow=creature_scene()
+    dog.pos.z=11
+    check(e.set_lower(false) and e.enable_step(),'lower off still permits main arrivals')
+    for _,u in ipairs(m.citizens) do u.pos.z=10 end
+    cow.pos.x=17;e.update_snapshot()
+    local rows='91 10 20 -1 0 1 57 0 0 1 1\n92 12 20 -1 0 2 100 0 0 2 1\n'
+        ..'93 14 20 -1 0 2 100 0 0 3 -1\n94 17 20 -1 0 3 100 -2 0 4\n'
+    check(m.rows==rows and m.ramp_view[3]==10,'stairs retain lean and hop, smooth ramp has correct span')
+    e.update_snapshot()
+    check(m.rows==rows,'stationary arrival retains the original event')
+    cow.pos.x=18;e.update_snapshot()
+    check(not m.rows:find('94 ',1,true) and m.actors:find('94 18 20 1\n',1,true)
+        and not e.runtime.sampling_cache.smooth[94],'ordinary main movement uses occupancy only')
+    m.clock=m.clock+400;e.update_snapshot()
+    check(m.rows=='91 10 20 -1 0 1 57\n92 12 20 -1 0 2\n93 14 20 -1 0 2\n','main actor format remains compact')
+    check(e.set_creatures(false),'disable extra poses for stair arrival')
+    cat.pos.z=9;e.update_snapshot();cat.pos.z=10;e.update_snapshot()
+    check(m.rows=='92 12 20 -1 0 3 100 0 0 5 1\n','disabled poses still use a smooth stair arrival')
+    m.clock=m.clock+400;e.update_snapshot()
+    check(m.rows=='' and next(e.runtime.sampling_cache.smooth)==nil,'expired arrivals leave no ordinary actor cache')
+end)
+
+case('lower occupancy, airborne units and offscreen animals remain protected',function()
+    local m,e,_,cat,_,cow=creature_scene()
+    cat.pos.x=15
+    cow.flags1.caged=true
+    for i=1,200 do m.citizens[4+i]={id=100+i,race=4,pos={x=500+i,y=500,z=9},flags1={}} end
+    check(e.enable_step(),'start occupancy checks')
+    cat.pos.x=16;e.update_snapshot()
+    check(#m.lower_rows==0,'a caged animal still blocks ambiguous lower tiles')
+    check(not e.runtime.sampling_cache.smooth[300] and not e.runtime.units[300],'offscreen wildlife is not tracked')
+    cow.flags1.caged=false;cow.pos.x=18;e.update_snapshot()
+    check(#m.lower_rows==0,'a blocked arrival cannot reappear after separation')
+    for _,flag in ipairs{'projectile','rider','ridden','caged','on_ground','swimming'} do
+        local flags=flag=='swimming' and cow.flags2 or cow.flags1
+        flags[flag]=true;cow.pos.x=19;e.update_snapshot()
+        check(#m.lower_rows==0,flag..' cannot start a lower step')
+        flags[flag]=false;cow.pos.x=18;e.update_snapshot()
+        check(#m.lower_rows==0,flag..' does not provide a valid walking origin')
+    end
+    e.dfhack.maps.getTileType=function(p) return p.x==19 and 0 or 1 end
+    cow.pos.x=19;e.update_snapshot()
+    check(#m.lower_rows==0,'flight through empty space is not treated as walking')
+    cow.pos.x=18;e.update_snapshot()
+    check(#m.lower_rows==0,'landing after flight is not treated as a ground step')
+    cow.pos.z=10;e.update_snapshot()
+    check(m.rows=='' and not m.ramp_view,'unconnected floor change cannot start an arrival')
+end)
+
+case('smooth animals retain adjacent-floor history at both viewport edges',function()
+    local m,e,_,_,_,cow=creature_scene()
+    m.citizens={cow}
+    cow.pos.z=11;cow.pos.x=17
+    e.df.global.window_z=9
+    e.df.global.window_x=18
+    check(e.enable_step(),'start with an offscreen animal two floors up')
+    check(not e.runtime.sampling_cache.smooth[94],'irrelevant upper floors have no cache entries')
+    cow.pos.z=10;e.update_snapshot()
+    check(e.runtime.sampling_cache.smooth[94]~=nil,'immediately adjacent floor retained within margin')
+    cow.pos.z=9;cow.pos.x=16;e.df.global.window_x=15;e.update_snapshot()
+    check(m.rows=='94 1 20 -1 0 3 100 1 0 1\n','smooth descent from an initially offscreen upper tile')
+    e.df.global.window_z=10;e.df.global.window_x=0
+    cow.pos.z=2;cow.pos.x=30;e.update_snapshot()
+    cow.pos.x=29;e.update_snapshot()
+    check(m.lower_rows[8]=='94 29 20 -1 0 3 100 1 0 2\n','an eighth-floor arrival keeps its origin just outside the edge')
+end)
+
+case('pan through creature arrivals reprojects both stairs and ramps without replay',function()
+    local m,e,_,cat,dog,cow=creature_scene()
+    dog.pos.z=11
+    check(e.enable_step(),'start moving camera')
+    e.df.global.window_x=2;e.df.global.window_y=1
+    cat.pos.z=10;dog.pos.z=10;cow.pos.z=10;cow.pos.x=17
+    e.update_snapshot()
+    check(m.rows=='92 10 19 -1 0 2 100 0 0 1 1\n93 12 19 -1 0 2 100 0 0 2 -1\n94 15 19 -1 0 3 100 -2 0 3\n',
+        'pan during arrival preserves both directions')
+    e.df.global.window_x=4;e.update_snapshot()
+    check(m.rows=='92 8 19 -1 0 2 100 0 0 1 1\n93 10 19 -1 0 2 100 0 0 2 -1\n94 13 19 -1 0 3 100 -2 0 3\n',
+        'pan during an active event retains the serial')
+    e.df.global.window_x=18;e.update_snapshot()
+    check(not m.ramp_view,'events outside the viewport are discarded even inside the actor margin')
+    e.df.global.window_x=0;e.update_snapshot()
+    check(not m.ramp_view,'panning back cannot replay a discarded arrival')
+    e.df.global.window_z=11;e.update_snapshot()
+    cow.pos.z=9;cow.pos.x=16;e.df.global.window_z=9;e.update_snapshot()
+    check(not m.ramp_view and m.actors:find('94 16 19 1\n',1,true),'switching floors cannot synthesize an arrival')
 end)
 end
 

@@ -66,21 +66,66 @@ static int movement_continuity_tests(void){
         MOTION_CHECK(!start_walking_handoff(&stride,&walker,13,21,380));
     }
     memset(lower_motions,0,sizeof(lower_motions));
-    Unit lower_unit={.id=72,.x=10,.y=20,.side=-1};
+    Unit lower_unit={.id=72,.x=10,.y=20,.side=-1,.floor_serial=1,.floor_dx=-1};
     out=(MotionResult){.active=1,.sx=9,.sy=20,.progress=.5f,.movement_id=127};
+    lower_center_motion(&out,&lower_unit,99,1,100);
+    uint64_t lower_id=out.movement_id;
+    MOTION_CHECK(out.active && out.progress==0 && lower_id!=127 && near_float(out.sx,9));
     lower_center_motion(&out,&lower_unit,99,1,150);
+    MOTION_CHECK(out.active && near_float(out.progress,.5f) && out.movement_id==lower_id);
     render_frame.key.x=1;lower_unit.x=9;
     out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,99,1,160);
-    MOTION_CHECK(out.active && near_float(out.sx,8) && out.progress>.5f && out.movement_id==127);
+    MOTION_CHECK(out.active && near_float(out.sx,8) && out.progress>.5f && out.movement_id==lower_id);
     out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,100,1,165);
     MOTION_CHECK(!out.active); /* A different sprite cannot inherit the step. */
     render_frame.key.x=2;lower_unit.x=8;
     out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,99,1,170);
-    MOTION_CHECK(out.active && near_float(out.sx,7) && out.progress>.6f && out.movement_id==127);
+    MOTION_CHECK(out.active && near_float(out.sx,7) && out.progress>.6f && out.movement_id==lower_id);
     render_frame.key.z++;
     out=(MotionResult){.progress=1};lower_center_motion(&out,&lower_unit,99,1,180);
     MOTION_CHECK(!out.active);
     render_frame.key=(FrameKey){0};
+    {
+        const char steps[]="71 4 2 1 1 3 100 -1 0 19\n72 6 2 -1 0 2 100 1 0 20\n73 8 2 1 1 1 60 0 -1 21\n";
+        Snapshot *below=parse_snapshot(steps,sizeof(steps)-1);
+        MOTION_CHECK(valid_lower_snapshot(below));
+        if(below){
+            below->depth=2;
+            Unit a=below->units[0],b=below->units[1];
+            /* The actors share a texture and walk in opposite directions.
+             * Preserve the event across a pixel pan and a paused tick. */
+            lower_center_motion(&out,&a,123,2,60);uint64_t first=out.movement_id;
+            MOTION_CHECK(out.active && out.progress==0 && out.sx==3);
+            lower_center_motion(&out,&b,123,2,65);uint64_t second=out.movement_id;
+            MOTION_CHECK(out.active && out.sx==7 && first!=second);
+            render_frame.key.ox=12;
+            lower_center_motion(&out,&a,123,2,110);
+            MOTION_CHECK(out.active && out.movement_id==first && near_float(out.progress,.5f));
+            lower_center_motion(&out,&a,123,2,110);
+            MOTION_CHECK(out.active && out.movement_id==first && near_float(out.progress,.5f));
+            a.x++;a.floor_serial++;
+            lower_center_motion(&out,&a,123,2,110);
+            MOTION_CHECK(out.active && near_float(out.sx,3.5f) && out.movement_id!=first);
+            lower_center_motion(&out,&b,123,2,180);
+            MOTION_CHECK(!out.active && out.progress==1);
+            lower_center_motion(&out,&b,123,2,210);
+            MOTION_CHECK(!out.active); /* Do not restart a repeated serial. */
+            Proxy p[]={
+                {.layer=1,.sx=3,.sy=2,.tx=4,.ty=2,.texpos=123,.texture=(void *)1,.progress=.35f,.movement_id=first},
+                {.layer=1,.sx=7,.sy=2,.tx=6,.ty=2,.texpos=123,.texture=(void *)1,.progress=.35f,.movement_id=second},
+                {.layer=1,.sx=8,.sy=1,.tx=8,.ty=2,.texpos=124,.texture=(void *)2,.progress=.35f,.movement_id=3}
+            };
+            Context c={0};
+            MOTION_CHECK(prepare_draws(&c,p,3,0,0,32,below,10));
+            if(c.count==3){
+                MOTION_CHECK(c.draws[0].eligible && !c.draws[0].angle && !c.draws[0].lift);
+                MOTION_CHECK(c.draws[1].eligible && !c.draws[1].angle && (DRC_ACTIONS || c.draws[1].lift>0));
+                MOTION_CHECK(c.draws[2].eligible && (DRC_ACTIONS || fabs(fabs(c.draws[2].angle)-6.0)<.001));
+            }
+            free_draws(&c);free(below);
+        }
+        render_frame.key=(FrameKey){0};
+    }
     {
         const char cat_wire[]="44 10 20 -1 0 2\n";
         Snapshot *cat=parse_snapshot(cat_wire,sizeof(cat_wire)-1);
@@ -104,7 +149,8 @@ static int movement_continuity_tests(void){
     snapshot_data=parse_snapshot(citizens,sizeof(citizens)-1);actor_data=parse_snapshot(actors,sizeof(actors)-1);
     MOTION_CHECK(snapshot_data && actor_data);
     if(snapshot_data && actor_data){
-        MotionTrack *known=motion_track(100,1);*known=(MotionTrack){.texpos=100,.id=42,.tx=10,.ty=20,.seen=GetTickCount64(),.key=render_frame.key};Unit found;
+        MotionTrack *known=bind_motion(42,&(VisibleTexture){.texpos=100,.count=1});
+        *known=(MotionTrack){.texpos=100,.id=42,.tx=10,.ty=20,.seen=GetTickCount64(),.key=render_frame.key};Unit found;
         MOTION_CHECK(resolve_visual_unit(snapshot_data,100,10,20,&found) && found.id==42);
         center[10*32+20]=999;use.motion_prepared=0;
         MOTION_CHECK(!resolve_visual_unit(snapshot_data,999,10,20,&found));
@@ -184,6 +230,122 @@ static int movement_continuity_tests(void){
             get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
             MOTION_CHECK(!out.active && out.progress==1);
             use.foreground_transition=0;
+            {
+                /* Actors 52 and 8244 even collide in the actor hash. All three
+                 * share one texture, and 52 has occupancy but no gait row. */
+                const char gait_rows[]="8244 16 20 -1 1 2\n67 24 20 1 1 2\n";
+                const char occupancy_rows[]="52 10 20 1\n8244 16 20 1\n67 24 20 1\n";
+                Snapshot *previous_snapshot=snapshot_data,*previous_actors=actor_data;
+                snapshot_data=parse_snapshot(gait_rows,sizeof(gait_rows)-1);
+                actor_data=parse_snapshot(occupancy_rows,sizeof(occupancy_rows)-1);
+                MOTION_CHECK(snapshot_data && actor_data);
+                if(snapshot_data && actor_data){
+                    snapshot_data->floor_view_valid=1;render_frame.key=(FrameKey){0};
+                    use.camera_pan=0;*manager=150;
+                    memset(motion_tracks,0,sizeof(motion_tracks));
+                    center[16*32+20]=center[24*32+20]=100;use.motion_prepared=0;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                    MOTION_CHECK(out.active && out.progress==.5f && out.movement_id==77);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,4,10,19);
+                    MOTION_CHECK(out.active && out.movement_id==999); /* No pan yet, leave producer untouched. */
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,16,20);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,24,20);
+                    MOTION_CHECK(!bound_motion(100) && motion_track(52,100,0)!=motion_track(8244,100,0));
+                    use.camera_pan=1;render_frame.key.x=snapshot_data->view_x=1;
+                    actor_data->units[0].x=9;
+                    actor_data->units[1].x=snapshot_data->units[0].x=15;
+                    actor_data->units[2].x=snapshot_data->units[1].x=23;
+                    center[10*32+20]=center[16*32+20]=center[24*32+20]=0;
+                    center[9*32+20]=center[15*32+20]=center[23*32+20]=100;use.motion_prepared=0;
+                    LONG64 prev_smooth=camera_pan_smooth_moves,prev_shared=camera_pan_shared_moves;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,9,20);
+                    MOTION_CHECK(out.active && out.sx==8 && out.progress==.5f && out.movement_id==77);
+                    MOTION_CHECK(camera_pan_smooth_moves>prev_smooth && camera_pan_shared_moves>prev_shared);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,15,20);
+                    MOTION_CHECK(!out.active && out.sx==15);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,4,23,19);
+                    MOTION_CHECK(!out.active && out.progress==1);
+                    /* Real moves in opposite directions while panning. */
+                    *manager=200;
+                    actor_data->units[0].x=10;
+                    actor_data->units[1].x=snapshot_data->units[0].x=16;
+                    actor_data->units[2].x=snapshot_data->units[1].x=22;
+                    center[9*32+20]=center[15*32+20]=center[23*32+20]=0;
+                    center[10*32+20]=center[16*32+20]=center[22*32+20]=100;use.motion_prepared=0;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                    uint64_t plain_id=out.movement_id;
+                    MOTION_CHECK(out.active && out.sx==9 && out.progress==0 && (plain_id&RECOVERED_MOTION_FLAG));
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,16,20);
+                    uint64_t pet_id=out.movement_id;
+                    MOTION_CHECK(out.active && out.sx==15 && out.progress==0 && pet_id!=plain_id);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,22,20);
+                    MOTION_CHECK(out.active && out.sx==23 && out.movement_id!=pet_id && out.movement_id!=plain_id);
+                    *manager=225;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,4,10,19);
+                    MOTION_CHECK(out.active && out.inherited && out.sx==9 && out.sy==19 && out.movement_id==plain_id);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+                    MOTION_CHECK(out.active && !out.inherited && out.sy==19 && out.movement_id==plain_id);
+                    designations[10*32+19]=701;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,8,10,19);
+                    MOTION_CHECK(out.movement_id==999); /* Terrain order remains independent. */
+                    designations[10*32+19]=700;
+                    /* Stale or ambiguous occupancy never drives translation. */
+                    actor_data->timestamp=GetTickCount64()-SNAPSHOT_TTL_MS-1;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                    MOTION_CHECK(!out.active);
+                    actor_data->timestamp=GetTickCount64();actor_data->units[1].x=10;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                    MOTION_CHECK(!out.active);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,4,10,19);
+                    MOTION_CHECK(!out.active);
+                    actor_data->units[1].x=16;
+                    /* A stale producer result cannot restart the step on release. */
+                    use.camera_pan=0;*manager=250;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                    MOTION_CHECK(out.active && out.movement_id==plain_id && out.progress==.5f);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,4,10,19);
+                    MOTION_CHECK(out.active && out.inherited && out.movement_id==plain_id && out.progress==.5f);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,16,20);
+                    MOTION_CHECK(out.active && out.movement_id==pet_id && out.progress==.5f);
+                    *manager=300;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                    MOTION_CHECK(!out.active && out.progress==1);
+                    get_movement_wrapper(manager,&out,render_frame.viewport,4,10,19);
+                    MOTION_CHECK(!out.active && out.progress==1);
+                    /* A temporary floor row must not trigger a flat step at a
+                     * blocked ramp. Keep the event after that row expires. */
+                    const char smooth_ramp[]="52 11 20 1 1 3 100 -2 0 950\n";
+                    Snapshot *temporary=parse_snapshot(smooth_ramp,sizeof(smooth_ramp)-1);
+                    MOTION_CHECK(temporary!=NULL);
+                    if(temporary){
+                        Snapshot *normal=snapshot_data;snapshot_data=temporary;
+                        temporary->floor_view_valid=1;temporary->view_x=1;
+                        actor_data->units[0].x=11;use.camera_pan=1;
+                        center[11*32+20]=100;use.motion_prepared=0;
+                        get_movement_wrapper(manager,&out,render_frame.viewport,1,11,20);
+                        MOTION_CHECK(!out.active);
+                        center[10*32+20]=0;use.motion_prepared=0;
+                        get_movement_wrapper(manager,&out,render_frame.viewport,1,11,20);
+                        uint64_t event=out.movement_id;
+                        MOTION_CHECK(out.active && out.sx==10 && (event&MOTION_KIND_MASK)==RAMP_MOTION_KIND);
+                        snapshot_data=normal;free_snapshot(temporary);
+                        actor_data->units[0].x=10;render_frame.key.x=snapshot_data->view_x=2;
+                        center[11*32+20]=0;center[10*32+20]=100;use.motion_prepared=0;*manager=350;
+                        get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                        MOTION_CHECK(out.active && out.sx==9 && out.progress==.5f && out.movement_id==event);
+                        use.camera_pan=0;*manager=375;
+                        get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                        MOTION_CHECK(out.active && out.progress>.8f && out.movement_id==event);
+                    }
+                    /* New occupant at the same coordinate cannot inherit actor 52. */
+                    actor_data->units[0].id=53;use.camera_pan=1;
+                    get_movement_wrapper(manager,&out,render_frame.viewport,1,10,20);
+                    MOTION_CHECK(!out.active && out.sx==10);
+                    center[16*32+20]=center[22*32+20]=0;use.motion_prepared=0;
+                }
+                free_snapshot(snapshot_data);free_snapshot(actor_data);
+                snapshot_data=previous_snapshot;actor_data=previous_actors;
+            }
             render_frame.key=(FrameKey){0};snapshot_data->view_x=0;
             snapshot_data->floor_view_valid=0;*manager=150;
             memset(motion_tracks,0,sizeof(motion_tracks));

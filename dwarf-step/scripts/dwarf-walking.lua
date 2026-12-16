@@ -14,9 +14,10 @@ The creatures option gives upright humanoids the dwarf gait,
 with reduced lean for taller humanoids. Cats and dogs use a small hop.
 The option defaults to on and can be turned off independently.
 
-Standing dwarves also step on visible lower levels and when they arrive on
-the displayed floor via a ramp or connected stairs. The lower option is on
-by default and can be toggled independently.
+Walking creatures also move on visible lower levels and when they arrive on
+the displayed floor via a ramp or connected stairs. Other creatures move
+smoothly without a lean or hop. The lower option defaults to on and can be
+toggled independently.
 
 Native gait requires Windows x64, DF 53.17, DFHack 53.17-r1 or 53.17-r2
 and the corresponding smooth-movement build. AnvilWeave is optional.
@@ -29,9 +30,10 @@ installing, updating or removing this native mod.
 -- standalone command registers map callbacks and starts itself.
 local host=...
 if type(host)~='table' or not host.renderer then host=nil end
-local VERSION = host and host.version or '0.2.14'
+local VERSION = host and host.version or '0.2.15'
 ACTIONS_HANDOFF = 1
 local FLOOR_STEP_SNAPSHOT_MS = 400
+local SMOOTH_GAIT = 3
 
 local function tile_shape(x, y, z)
     local tile = dfhack.maps.getTileType{x=x,y=y,z=z}
@@ -322,11 +324,27 @@ function shutdown(respect_external_disable)
     return ok, err
 end
 
+-- A lower-level step has a world-space origin even during a camera pan.
+-- Only its viewport position changes between snapshots of the same event.
+local function new_step_event(now,dx,dy,stair)
+    runtime.floor_step_serial=(runtime.floor_step_serial or 0)%2147483647+1
+    return {dx=dx,dy=dy,stair=stair,serial=runtime.floor_step_serial,start=now}
+end
+
+local function update_event_row(event,id,rx,ry,side,retarget,gait,scale)
+    if event.rx~=rx or event.ry~=ry or event.gait~=gait or event.scale~=scale then
+        event.rx,event.ry,event.gait,event.scale=rx,ry,gait,scale
+        local row=('%d %d %d %d %d %d %d %d %d %d'):format(
+            id,rx,ry,side,retarget,gait,scale,event.dx,event.dy,event.serial)
+        event.row=row..(event.stair and (' %d\n'):format(event.stair) or '\n')
+    end
+end
+
 function update_snapshot()
     local epoch=runtime.generation
     local cache=runtime.sampling_cache
     if not cache or cache.epoch~=epoch then
-        cache={epoch=epoch,actors={},lines={},actor_lines={},species={},humanoid_castes={}}
+        cache={epoch=epoch,actors={},lines={},actor_lines={},species={},humanoid_castes={},smooth={}}
         runtime.sampling_cache=cache
     end
     local lines,actors=cache.lines,cache.actor_lines
@@ -336,8 +354,7 @@ function update_snapshot()
     runtime.scan_generation=generation
     local wx,wy,wz=df.global.window_x,df.global.window_y,df.global.window_z
     local same_floor=wz==cache.wz
-    local same_view=wx==cache.wx and wy==cache.wy and same_floor
-    cache.wx,cache.wy,cache.wz=wx,wy,wz
+    cache.wz=wz
     local now
     local viewport=df.global.gps.main_viewport
     local width,height=viewport and viewport.dim_x,viewport and viewport.dim_y
@@ -361,7 +378,7 @@ function update_snapshot()
     local expand_creatures=preferences.creatures
     if expand_creatures and not cache.dwarf_length then cache.dwarf_length=dwarf_reference_length(raws) end
     local extra_count,visible_floor_steps=0,0
-    local units=runtime.units
+    local units,smooth=runtime.units,cache.smooth
     local feed=runtime.motion and runtime.motion.read()
     local isActive,isCitizen,isResident=dfhack.units.isActive,dfhack.units.isCitizen,dfhack.units.isResident
     -- Ask DFHack to filter before crossing into Lua. Keep an extra tile and
@@ -378,7 +395,9 @@ function update_snapshot()
                 (not bounded or (x>=x0 and y>=y0 and x<x1 and y<y1))
             local id=unit.id
             local rx,ry=x-wx,y-wy
-            local depth=rx>=0 and ry>=0 and rx<(width or 0) and ry<(height or 0) and lower[wz-z]
+            local in_view=not bounded or (rx>=0 and ry>=0 and rx<width and ry<height)
+            local below=lower[wz-z]
+            local depth=in_view and below
             local tile_index
             if depth then
                 tile_index=rx*height+ry
@@ -401,10 +420,17 @@ function update_snapshot()
             end
             local flags=unit.flags1
             local dwarf=species=='DWARF' and x>=0 and y>=0 and z>=0 and (isCitizen(unit) or isResident(unit))
+            -- Ordinary animals already use the actor table on the main floor.
+            -- Retain their positions only below the view or near a possible
+            -- arrival, never across the whole active population.
+            local near_arrival=not dwarf and bounded and (below or z==wz-1 or z==wz+1)
+                and x>=x0-1 and y>=y0-1 and x<=x1 and y<=y1
+            local tracked=dwarf or (x>=0 and y>=0 and z>=0 and
+                (near_arrival or (visible and (expand_creatures or smooth[id]))))
+            local walking=tracked and not (flags.on_ground or flags.caged or flags.projectile
+                or flags.rider or flags.ridden or (unit.flags2 and unit.flags2.swimming))
             local gait=dwarf and 0 or nil
-            if not dwarf and expand_creatures and visible and not flags.on_ground and not flags.caged
-                and not flags.projectile and not flags.rider and not flags.ridden
-                and not unit.flags2.swimming then
+            if not dwarf and walking and expand_creatures then
                 if species=='CAT' or species=='DOG' then
                     gait=2
                 elseif species=='DWARF' then
@@ -417,25 +443,27 @@ function update_snapshot()
                     if race_castes[caste] then gait=1 end
                 end
             end
+            if not gait and walking and (near_arrival or smooth[id]) then gait=SMOOTH_GAIT end
             if gait~=nil then
-                local data=units[id]
+                local records=gait==SMOOTH_GAIT and smooth or units
+                local data=records[id]
                 -- A shared step can arrive before or after this frame. Only
                 -- accept a step that joins the last and current native tiles.
-                local move=feed and feed.moves[id]
+                local move=gait~=SMOOTH_GAIT and feed and feed.moves[id]
                 if move and (move.x~=x or move.y~=y or move.z~=z) then move.phase=nil;move=nil end
                 local step=data and data.step or 0
                 if move and not data and move.phase then
                     step=move.phase
                     feed.resumed=feed.resumed+1
                 end
-                local walking=dwarf and not (flags.on_ground or flags.caged or flags.projectile or flags.rider or flags.ridden
-                    or (unit.flags2 and unit.flags2.swimming))
                 local floor_step=data and data.floor_step
                 local lower_step=depth and same_floor and walking and data and data.lower_step
-                if floor_step then
+                if floor_step or lower_step then
                     now=now or dfhack.getTickCount()
-                    if not walking or not same_view or not visible or now<floor_step.start or
-                        now-floor_step.start>=FLOOR_STEP_SNAPSHOT_MS then floor_step=nil end
+                    if floor_step and (not walking or not same_floor or not visible or not in_view or
+                        now<floor_step.start or now-floor_step.start>=FLOOR_STEP_SNAPSHOT_MS) then floor_step=nil end
+                    if lower_step and (lower_step.blocked or now<lower_step.start or
+                        now-lower_step.start>=FLOOR_STEP_SNAPSHOT_MS) then lower_step=nil end
                 end
                 if data and (data.x~=x or data.y~=y or data.z~=z)then
                     local dx,dy,dz=data.x-x,data.y-y,z-data.z
@@ -444,9 +472,11 @@ function update_snapshot()
                     lower_step=nil
                     if dz==0 and adjacent then
                         step=step+1;changes=changes+1
-                        if depth and same_floor and walking and data.walking then
+                        if depth and same_floor and walking and data.walking and
+                            (dwarf or (tile_shape(x,y,z)~=df.tiletype_shape.EMPTY and
+                                tile_shape(data.x,data.y,z)~=df.tiletype_shape.EMPTY)) then
                             now=now or dfhack.getTickCount()
-                            lower_step=now
+                            lower_step=new_step_event(now,dx,dy)
                         end
                     elseif walking and data.walking and adjacent and math.abs(dz)==1 and (visible or data.z==wz) then
                         local vertical=dx==0 and dy==0
@@ -454,30 +484,29 @@ function update_snapshot()
                             (not vertical and is_ramp_step(data,x,y,z))
                         if valid then
                             step=step+1;changes=changes+1
-                            -- The destination's main viewport owns the draw.
-                            if visible and same_view then
+                            -- Camera XY changes reproject the same event. A
+                            -- floor switch must never replay an old arrival.
+                            if visible and in_view and same_floor then
                                 now=now or dfhack.getTickCount()
-                                runtime.floor_step_serial=(runtime.floor_step_serial or 0)%2147483647+1
                                 -- Enter a lower ramp from its edge, since the
                                 -- upper position may project onto a wall.
                                 local span=dz>0 and 2 or 1
-                                floor_step={dx=dx*span,dy=dy*span,stair=vertical and dz or nil,
-                                    serial=runtime.floor_step_serial,start=now}
+                                floor_step=new_step_event(now,dx*span,dy*span,vertical and dz or nil)
                             end
                         else
                             step=0
                         end
                     else step=0 end
-                    if feed and step>0 then
+                    if gait~=SMOOTH_GAIT and feed and step>0 then
                         data.from_x,data.from_y,data.from_z=data.x,data.y,data.z
                         data.changed=feed.checked
                     else data.changed=nil end
                 end
-                if not data then data={};units[id]=data end
+                if not data then data={};records[id]=data end
                 data.x=x;data.y=y;data.z=z;data.step=step;data.seen=generation
                 data.walking=walking;data.floor_step=floor_step;data.lower_step=lower_step
-                if runtime.cooperation or host then
-                    data.visible_gait=visible and (not dwarf or walking) and gait or nil
+                if gait~=SMOOTH_GAIT and (runtime.cooperation or host) then
+                    data.visible_gait=visible and walking and gait or nil
                     data.moving,data.direction=move and move.moving,move and move.direction
                     data.move_tick,data.turn_tick=move and move.tick,move and move.turn
                     if move then
@@ -491,17 +520,14 @@ function update_snapshot()
                         end
                     end
                 end
-                if lower_step then
-                    now=now or dfhack.getTickCount()
-                    if now>=lower_step and now-lower_step<FLOOR_STEP_SNAPSHOT_MS then
-                        depth.moving[#depth.moving+1]={id=id,index=tile_index,x=rx,y=ry,step=step}
-                    else data.lower_step=nil end
-                end
-                if visible and (not dwarf or walking) then
+                if lower_step or (visible and walking and (gait~=SMOOTH_GAIT or floor_step)) then
                     local side=step%2==1 and -1 or 1
                     local retarget=step>=2 and 1 or 0
                     local scale=gait==1 and species~='DWARF' and humanoid_lean_percent(unit,cache.dwarf_length) or 100
-                    if data.row_x~=rx or data.row_y~=ry or data.row_side~=side or data.row_retarget~=retarget
+                    local event=lower_step or floor_step
+                    if event then
+                        update_event_row(event,id,rx,ry,side,retarget,gait,scale)
+                    elseif data.row_x~=rx or data.row_y~=ry or data.row_side~=side or data.row_retarget~=retarget
                         or data.row_gait~=gait or data.row_scale~=scale then
                         data.row_x=rx;data.row_y=ry;data.row_side=side;data.row_retarget=retarget
                         data.row_gait=gait;data.row_scale=scale
@@ -509,21 +535,22 @@ function update_snapshot()
                             or gait>0 and ('%d %d %d %d %d %d\n'):format(id,rx,ry,side,retarget,gait)
                             or ('%d %d %d %d %d\n'):format(id,rx,ry,side,retarget)
                     end
-                    count=count+1
-                    if floor_step then
-                        if not floor_step.row then
-                            local row=('%d %d %d %d %d 0 100 %d %d %d'):format(
-                                id,rx,ry,side,retarget,floor_step.dx,floor_step.dy,floor_step.serial)
-                            floor_step.row=row..(floor_step.stair and (' %d\n'):format(floor_step.stair) or '\n')
-                        end
-                        lines[count]=floor_step.row;visible_floor_steps=visible_floor_steps+1
-                    else lines[count]=data.row end
-                    if gait>0 then extra_count=extra_count+1 end
+                    if lower_step then
+                        lower_step.id,lower_step.index=id,tile_index
+                        depth.moving[#depth.moving+1]=lower_step
+                    else
+                        count=count+1
+                        lines[count]=floor_step and floor_step.row or data.row
+                        if floor_step then visible_floor_steps=visible_floor_steps+1 end
+                        if gait>0 and gait~=SMOOTH_GAIT then extra_count=extra_count+1 end
+                    end
                 end
+                if gait==SMOOTH_GAIT and visible and not floor_step then smooth[id]=nil end
             end
         end
     end
     for id,data in pairs(units)do if data.seen~=generation then units[id]=nil end end
+    for id,data in pairs(smooth)do if data.seen~=generation then smooth[id]=nil end end
     for id,data in pairs(cache.actors)do if data.seen~=generation then cache.actors[id]=nil end end
     for i=count+1,old_lines do lines[i]=nil end
     for i=actor_count+1,old_actors do actors[i]=nil end
@@ -534,7 +561,10 @@ function update_snapshot()
         local rows={}
         for _,unit in ipairs(depth.moving) do
             if depth.tiles[unit.index]==unit.id then
-                rows[#rows+1]=('%d %d %d %d %d\n'):format(unit.id,unit.x,unit.y,unit.step%2==1 and -1 or 1,unit.step>=2 and 1 or 0)
+                rows[#rows+1]=unit.row
+            else
+                -- Separating later must not replay a hidden step.
+                unit.blocked=true
             end
         end
         if #rows>0 then lower_wires[i]=table.concat(rows);deepest=math.max(deepest,i);lower_count=lower_count+#rows end
