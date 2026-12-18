@@ -5,8 +5,12 @@ assert(guard=='test-copy' and dfhack.isSiteLoaded() and df.global.pause_state)
 assert(root==dfhack.filesystem.getBaseDir():gsub('\\','/'):gsub('/+$',''))
 assert(dfhack.getSavePath():gsub('\\','/')==root..'/save/QA_panels')
 local release=dfhack.getDFHackVersion()
-assert((release=='53.17-r1' or release=='53.17-r2') and not dfhack.dwarf_actions_owns_walking)
-local w,aw=reqscript('dwarf-walking'),reqscript('anvilweave')
+assert(not dfhack.dwarf_actions_owns_walking)
+local aw=reqscript('anvilweave')
+local component=aw.components()['unit-renderer-v1']
+assert(aw.probe{profile='unit-renderer-v1'}.ok and component.abi and component.abi.walking=='0.2.15',
+    'A verified matching renderer is required. Use fortress-basic.lua for a command-only host.')
+local w=reqscript('dwarf-walking')
 local id,slot='dwarf_step','dwarf.smooth_movement'
 local m,peer=aw.mod(id),aw.mod('walking_test')
 local function running()
@@ -26,7 +30,7 @@ local function base()
 end
 if phase=='claim' then
     local s=running()
-    local r=aw.compatibility(id,'53.17-r1')
+    local r=aw.compatibility(id,release)
     assert(r.ready==1 and r.unavailable==0 and #r.changes==0)
     assert(m:canUse('native_gait') and m:canUse('smooth_movement'))
     assert(w.set_angle(s.angle) and w.set_duration(s.duration_ms))

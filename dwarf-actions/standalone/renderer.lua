@@ -1,41 +1,58 @@
 --@ module = true
 -- Load one native module for both movement modes. DF mode owns a minimal
 -- smooth-movement session while WALK uses the full walking sampler.
-local dll='/internal/dwarf-actions/dwarf-actions-renderer.dll'
+-- The renderer ABI is independent of the Lua client's release number.
+local NATIVE_ABI='0.8.2'
+version=NATIVE_ABI
 local state={active=false}
 
+local function resolve()
+    local platform=tostring(dfhack.getOSType()):lower()
+    if platform~='windows' and platform~='win32' and platform~='win64' then
+        return nil,'The Actions renderer requires Windows.'
+    end
+    if not dfhack.findScript('anvilweave') then return nil,'Install AnvilWeave with verified renderers.' end
+    local aw=reqscript('anvilweave')
+    if aw.API~=1 or aw.HOST_API~=1 or aw.COMPAT_API~=1 or aw.COMPONENT_API~=1
+            or type(aw.smoothMovement)~='function' then
+        return nil,'Update AnvilWeave to a version with renderer verification.'
+    end
+    local component=aw.components()['unit-renderer-v1']
+    if not component or component.state~='verified' then
+        return nil,'AnvilWeave renderer: '..tostring(component and component.state or 'missing')
+    end
+    if type(component.abi)~='table' or component.abi.actions~=NATIVE_ABI then
+        return nil,'AnvilWeave has no verified Actions renderer for ABI '..NATIVE_ABI..'.'
+    end
+    -- renderer_path verifies both exact host profiles and the fixed AW file.
+    -- Also require the actual DFHack plugin, even for a direct native() call.
+    local file=reqscript('internal/dwarf-actions/animation-events').renderer_path('actions')
+    if not file then return nil,'AnvilWeave has not verified the renderer on this host.' end
+    if aw.probe{plugins={['smooth-movement']={}}}.ok~=true then
+        return nil,'The smooth-movement plugin is unavailable.'
+    end
+    if state.path and state.path~=file then return nil,'AnvilWeave renderer changed. Restart DFHack.' end
+    local renderer=df.global.enabler and df.global.enabler.renderer
+    if not renderer or not tostring(renderer._type):find('renderer_2d',1,true) then
+        return nil,'The Actions renderer requires SDL 2D.'
+    end
+    return file
+end
+
 function aw_path()
-    if not reqscript then return end
-    local ok,file=pcall(function()
-        return reqscript('internal/dwarf-actions/animation-events').renderer_path('actions')
-    end)
-    if ok then return file end
+    local ok,file,why=pcall(resolve)
+    if not ok then return nil,'AnvilWeave renderer check failed: '..tostring(file) end
+    return file,why
 end
 
-local function bundled()
-    local release=dfhack.getDFHackVersion()
-    return release=='53.17-r1' or release=='53.17-r2'
-end
-
--- Both movement modes use this DLL. Refuse unreviewed builds before
--- loading it, touching the plugin, or taking over standalone Walking.
 function supported()
-    local os_type=tostring(dfhack.getOSType()):lower()
-    local version,release=dfhack.getDFVersion(),dfhack.getDFHackVersion()
-    if (os_type=='windows' or os_type=='win32' or os_type=='win64')
-        and (version=='v0.53.17 win64 STEAM' or version=='53.17')
-        and (bundled() or aw_path()) then return true end
-    return false,'Dwarf Actions requires Windows DF 53.17 with DFHack 53.17-r1 or 53.17-r2. Detected '..
-        os_type..' '..tostring(version)..' '..tostring(release)..'.'
+    local file,why=aw_path()
+    return file~=nil,why
 end
 
+-- Never try an old copy left by an overlay install.
 function path()
-    local provider=aw_path()
-    if provider then return provider end
-    if not bundled() then return end
-    local script=dfhack.findScript('dwarf-actions')
-    local directory=script and script:gsub('\\','/'):match('^(.*)/')
-    return directory and directory..dll
+    return aw_path()
 end
 
 local function command(...)
@@ -44,8 +61,14 @@ local function command(...)
     return output
 end
 
-local function smooth_enabled()
-    return command('smooth-movement'):find('smooth-movement: enabled',1,true)~=nil
+-- Both movement modes use AW's host adapter. Missing fields must never be
+-- guessed as "off", especially when restoring the player's original options.
+function readMovement()
+    local base,why=reqscript('anvilweave').smoothMovement()
+    assert(type(base)=='table' and type(base.enabled)=='boolean' and
+        type(base.flip)=='boolean' and type(base.zlevel)=='boolean',
+        why or 'Incomplete smooth-movement status from AnvilWeave.')
+    return base
 end
 
 function stop()
@@ -56,9 +79,13 @@ function stop()
         state.native.clear()
         state.owns=nil
     end
-    if state.previous~=nil then
-        if smooth_enabled()~=state.previous then
-            command(state.previous and 'enable' or 'disable','smooth-movement')
+    if state.previous then
+        local current=readMovement()
+        if current.enabled then command('disable','smooth-movement') end
+        -- Enabling the plugin can reset both flags. Retain the snapshot
+        -- until all writes succeed so cleanup can be retried.
+        for _,key in ipairs{'flip','zlevel'} do
+            command('smooth-movement',key,state.previous[key] and 'on' or 'off')
         end
         state.previous=nil
     end
@@ -98,31 +125,32 @@ function update(tick)
 end
 
 function native()
+    local file
+    if not state.active then file=assert(aw_path()) end
     if not state.native then
-        assert(supported())
-        local open,err=package.loadlib(assert(path(),'Actions renderer path missing'),'luaopen_dwarf_actions_renderer')
+        local open,err=package.loadlib(file,'luaopen_dwarf_actions_renderer')
         assert(open,err)
         local n=open()
-        assert(n and n.release_hooks and n.work_snapshot_version==1 and n.lower_steps and
+        assert(type(n)=='table' and n.version==NATIVE_ABI,'Actions renderer ABI mismatch. Restart after updating.')
+        assert(n.release_hooks and n.work_snapshot_version==1 and n.lower_steps and
             n.combat_hit_pose and n.combat_attack_variants and n.combat_spear_fx and n.combat_facing
             and n.combat_dodge_passthrough and n.vanilla_work_fx and n.work_flash_fx,
             'Incompatible Actions renderer. Restart after updating.')
-        state.native=n
+        state.native,state.path=n,file
     end
     return state.native
 end
 
-function start(tick,version)
+function start(tick)
     if state.active then return state end
     local ok,why=pcall(function()
-        assert(supported())
-        local renderer=df.global.enabler and df.global.enabler.renderer
-        assert(renderer and tostring(renderer._type):find('renderer_2d',1,true),'Standalone Actions requires the SDL 2D renderer')
         local n=native()
-        assert(n.version==version,'Actions renderer version mismatch. Restart after updating.')
-        if state.previous~=nil then stop() end
-        state.previous=smooth_enabled()
-        if not state.previous then command('enable','smooth-movement') end
+        if state.previous then stop() end
+        local base=readMovement()
+        if not base.enabled then
+            state.previous=base
+            command('enable','smooth-movement')
+        end
         assert(n.install())
         state.owns=true
         assert(n.set_angle(0))

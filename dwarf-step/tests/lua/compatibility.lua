@@ -1,14 +1,15 @@
 -- Optional integration. Point ANVILWEAVE_SCRIPTS at AW's scripts_modinstalled directory.
 local sandbox,case,check=...
 local root=assert(os.getenv('ANVILWEAVE_SCRIPTS'))
-local function setup(release,plugin,simulate_upgrade,provider)
+local function setup(release,plugin,simulate_upgrade,provider,game)
     local model=sandbox{skip_load=true}
     model.hack_version=release
+    model.df_version=game and 'v0.'..game..' win64 STEAM' or nil
     local env=model.env
     local api=env.dfhack
     if provider then
         env.io={open=function(path,mode)
-            if provider=='present' and mode=='rb' and
+            if provider~='missing' and mode=='rb' and
                     path==root:gsub('\\','/')..'/internal/anvilweave/unit-renderer-v1/dwarf-step-native.dll' then
                 return {close=function() end}
             end
@@ -42,13 +43,35 @@ local function setup(release,plugin,simulate_upgrade,provider)
             if name=='internal/dwarf-step/animation-events' then path=DWARF_WALKING_TEST_ROOT..'/scripts/animation-events.lua' end
             local mod=setmetatable({dfhack_flags={module=true}},{__index=env})
             assert(loadfile(path,'t',mod))()
+            -- Simulate AW's file verification result. No actual DLL is read
+            -- or executed. Host, registry, plugin and feature checks are real.
+            if provider and name=='internal/anvilweave/components' then
+                local status=mod.status
+                mod.status=function(profile)
+                    if profile=='unit-renderer-v1' then
+                        return provider=='invalid' and 'invalid' or 'verified'
+                    end
+                    return status(profile)
+                end
+                local report=mod.report
+                mod.report=function()
+                    local result=report()
+                    local component=result['unit-renderer-v1']
+                    if component.state=='verified' then
+                        component.abi=provider~='unspecified' and
+                            {walking=provider=='old' and '0.2.14' or '0.2.15'} or nil
+                    end
+                    return result
+                end
+            end
             if simulate_upgrade and name=='internal/anvilweave/host-policies' then
                 local list=mod.list
                 mod.list=function()
                     local rows=list()
-                    table.insert(rows[simulate_upgrade][1].releases,'53.17-r999')
+                    local rule={df=game or '53.17',platform='windows',releases={release}}
+                    table.insert(rows[simulate_upgrade],rule)
                     if provider then
-                        rows['unit-renderer-v1']={{df='53.17',platform='windows',releases={'53.17-r999'}}}
+                        rows['unit-renderer-v1']={rule}
                     end
                     return rows
                 end
@@ -66,9 +89,9 @@ local function setup(release,plugin,simulate_upgrade,provider)
     return model,env,env.reqscript('anvilweave'),timers
 end
 
-case('r1 and r2 support native gait with optional AW',function()
+case('r1 and r2 support native gait with a verified AW component',function()
     for _,release in ipairs{'53.17-r1','53.17-r2'} do
-        local model,e,aw,timers=setup(release)
+        local model,e,aw,timers=setup(release,true,nil,'present')
         local r=aw.compatibility('dwarf_step','53.17-r1')
         check(r.ready==1 and r.unavailable==0 and #r.changes==0,'both native hosts remain available')
         check(not next(timers) and not next(model.commands) and model.loads==0,'no title effects')
@@ -111,7 +134,7 @@ case('a later AW-approved host selects only basic movement',function()
             for _,z in ipairs{true,false} do
                 local model,e,aw,timers=setup('53.17-r999',true,'smooth-movement')
                 local r=aw.compatibility('dwarf_step','53.17-r1')
-                check(r.degraded==1 and r.unavailable==1 and #r.changes==1 and r.changes[1].feature=='native_gait','host diff')
+                check(r.degraded==1 and r.unavailable==1,'only the optional renderer is unavailable')
                 check(not next(timers) and not next(model.commands) and model.loads==0,'title has no side effects')
                 model.base={enabled=enabled,flip=flip,zlevel=z}
                 model.load()
@@ -159,6 +182,66 @@ case('only a reviewed command profile can authorize a later basic renderer',func
     check(m:canUse('smooth_movement') and not m:canUse('native_gait'),'native pin retained')
     m:clear()
     check(not model.base.enabled and not next(aw.claims()),'settings and claims restored')
+end)
+
+case('game upgrades follow AW profiles without a new client or local native fallback',function()
+    for _,v in ipairs{
+        {'53.17','53.17-r2',nil,'invalid'},
+        {'53.18','53.18-r1',nil,'present'},
+        {'53.18','53.18-r1'},
+        {'80.99','80.99-r9','smooth-movement'},
+        {'80.99','80.99-r9','smooth-movement','invalid'},
+    } do
+        local model,e,aw=setup(v[2],true,v[3],v[4],v[1])
+        -- Basic movement must not need any private renderer fields.
+        e.df.global.enabler=nil
+        model.load()
+        local s=e.get_status()
+        check(s.enabled and s.renderer_mode=='smooth_movement',v[2]..' basic mode')
+        check(not s.native and not s.native_path and model.loads==0,'no DLL loaded')
+        e.dfhack_flags.module=false
+        check(not pcall(assert(loadfile(DWARF_WALKING_TEST_ROOT..'/scripts/dwarf-walking.lua','t',e)),'self-test')
+            and model.loads==0,'manual self-test cannot bypass AW')
+        aw.mod('dwarf_step'):clear()
+        check(not e.isEnabled() and not model.base.enabled,'base settings restored')
+    end
+    local model,e=setup('80.99-r9',true,'smooth-movement','present','80.99')
+    model.load()
+    check(e.get_status().renderer_mode=='native_gait' and model.loads==1,'AW may approve a new game and renderer')
+    model,e=setup('80.99-r9',true,nil,'present','80.99')
+    model.load()
+    check(not e.isEnabled() and model.loads==0 and not next(model.commands),'unknown host denied')
+end)
+
+case('non-SDL renderer uses basic mode even when an AW native file is present',function()
+    local model,e,aw=setup('53.17-r2',true,nil,'present')
+    e.df.global.enabler.renderer._type='renderer_opengl'
+    model.load()
+    check(aw.mod('dwarf_step'):canUse('native_gait'),'host and plugin checks approved')
+    check(e.isEnabled() and e.get_status().renderer_mode=='smooth_movement','graphics mode checked separately')
+    e.dfhack_flags.module=false
+    check(not pcall(assert(loadfile(DWARF_WALKING_TEST_ROOT..'/scripts/dwarf-walking.lua','t',e)),'self-test')
+        and model.loads==0,'manual self-test cannot load the renderer')
+    aw.mod('dwarf_step'):clear()
+end)
+
+case('AW verification and the exact gait ABI are both required before loading a DLL',function()
+    for _,provider in ipairs{'unspecified','old','present'} do
+        local model,e,aw=setup('53.17-r2',true,nil,provider)
+        model.load()
+        check(aw.mod('dwarf_step'):canUse('native_gait'),'verified host and component')
+        local s=e.get_status()
+        if provider=='present' then
+            check(s.enabled and s.native.version=='0.2.15' and model.loads==1,'matching ABI starts once')
+        else
+            check(s.enabled and s.renderer_mode=='smooth_movement' and not s.native,'basic only for '..provider)
+            check(model.loads==0 and not model.installs,'ABI check before loadlib for '..provider)
+            e.dfhack_flags.module=false
+            check(not pcall(assert(loadfile(DWARF_WALKING_TEST_ROOT..'/scripts/dwarf-walking.lua','t',e)),'self-test')
+                and model.loads==0,'manual self-test also denied')
+        end
+        aw.mod('dwarf_step'):clear()
+    end
 end)
 
 case('basic movement startup failure rolls back and releases its slot',function()

@@ -36,18 +36,35 @@ end
 
 local function select_cap(cap)
     local current = df.global.enabler.fps
-    if current == cap then return end
+    if current == cap then return true end
     if set_cap(cap) then
         if current ~= session.applied_cap then session.previous_cap = current end
         session.applied_cap = cap
+        return true
     end
+    return false,'Unable to change the simulation speed.'
+end
+
+local function can_restore()
+    return session.applied_cap~=nil and session.applied_cap==df.global.enabler.fps
 end
 
 local function restore_cap()
-    if session.applied_cap and session.applied_cap == df.global.enabler.fps then
-        set_cap(session.previous_cap)
-    end
+    local ok=not can_restore() or set_cap(session.previous_cap)
     session.previous_cap, session.applied_cap = nil, nil
+    if not ok then return false,'Unable to restore the original simulation speed.' end
+    return true
+end
+
+function set_speed(value)
+    if not dfhack.isMapLoaded() or not dfhack.world.isFortressMode() then
+        return false,'Load a fortress first.'
+    end
+    if value=='reset' then return restore_cap() end
+    for _,preset in ipairs(presets) do
+        if value==preset.text then return select_cap(preset.cap) end
+    end
+    return false,'Use dwarf-actions speed 0.3x|0.5x|1x|2x|reset'
 end
 
 dfhack.onStateChange['dwarf-actions-speed'] = function(code)
@@ -107,6 +124,7 @@ local glyphs = {
     x={0,0,17,10,4,10,17},
     A={14,17,17,31,17,17,17}, D={30,17,17,17,17,17,30}, F={31,16,16,30,16,16,16},
     W={17,17,17,21,21,27,17}, L={16,16,16,16,16,16,31}, K={17,18,20,24,20,18,17},
+    R={30,17,17,30,20,18,17}, S={15,16,16,14,1,1,30}, T={31,4,4,4,4,4,4},
 }
 
 local function rgba(rgb)
@@ -254,7 +272,9 @@ function Speed:onRenderFrame(dc, rect)
     if now-self.walk_hover_since<400 or rect.y1<3 then return end
     local mode, available = self:walk_mode()
     local text = 'Enable Dwarf Actions to switch'
-    if available then
+    if mode=='speed_only' then
+        text=can_restore() and 'Restore previous simulation speed' or 'Speed only / dwarf-actions status'
+    elseif available then
         text = (mode=='walking' and 'Switch to DF' or 'Switch to WALK')..' / Right-click: animations'
     end
     local w = #text+4
@@ -277,6 +297,7 @@ function Speed:onRenderBody(dc)
     end
     local mode, available = self:walk_mode()
     local label = mode == 'walking' and 'WALK' or 'DF'
+    if mode=='speed_only' then label,available='RST',can_restore() end
     local state = not available and 'disabled' or (mouse_x and mouse_x>=walk.x and 'mode_hover' or 'mode')
     draw_button(dc,walk,label,state)
 end
@@ -285,8 +306,10 @@ function Speed:onInput(keys)
     if not keys._MOUSE_L and not keys._MOUSE_R then return false end
     local x = self:getMousePos()
     if x and x >= walk.x then
-        local _, available = self:walk_mode()
-        if keys._MOUSE_R then
+        local mode, available = self:walk_mode()
+        if mode=='speed_only' then
+            if keys._MOUSE_L and can_restore() then restore_cap() end
+        elseif keys._MOUSE_R then
             if available then self:animation_settings() end
         elseif available then self:switch_walk() end
         return true

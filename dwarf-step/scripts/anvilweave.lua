@@ -2,15 +2,9 @@
 -- Standalone Dwarf Walking only. Actions has its own private gait and driver.
 local ID, RESOURCE, PRIORITY = 'dwarf_step', 'dwarf.pose', 10
 local SMOOTH='dwarf.smooth_movement'
-local native_versions='>=53.17-r1 <=53.17-r2'
-local function requirements(managed)
-    local spec={df='53.17',features={
-        native_gait={dfhack=native_versions,plugins={['smooth-movement']={}}},
-        smooth_movement={plugins={['smooth-movement']={}}},
-    }}
-    if managed then spec.profile='smooth-movement'
-    else spec.dfhack=native_versions end
-    return spec
+local MOTION,RENDERER='smooth-movement','unit-renderer-v1'
+local function feature(profile)
+    return {profile=profile,plugins={[MOTION]={}}}
 end
 local options = {
     {'enabled', 'Use standalone Walking', 'set_preference'},
@@ -27,48 +21,49 @@ local function control(m, host, key, label, setter)
     end)
 end
 
-function connect(host, version, in_fortress, start_renderer, stop_renderer, load_preferences, platform_ok, native_ok)
+function connect(host, version, in_fortress, start_renderer, stop_renderer, load_preferences, native_abi)
     if not dfhack.findScript('anvilweave') then return nil, 'missing' end
     local aw = reqscript('anvilweave')
-    -- Older libraries cannot synchronously detach a native renderer on clear.
-    if aw.API~=1 or aw.COOP_API~=1 or aw.CLAIM_API~=1 or type(aw.VERSION)~='string'
-            or not aw.VERSION:match('^1%.%d+%.%d+$') then return nil, 'incompatible' end
-    local checks=aw.COMPAT_API==1 and type(aw.probe)=='function'
-    local managed=checks and aw.HOST_API==1
-    local spec=requirements(managed)
-    if managed and native_ok then
-        local release=dfhack.getDFHackVersion()
-        if release~='53.17-r1' and release~='53.17-r2' then
-            spec.features.native_gait.dfhack=release
-        end
-    end
-    if not checks and (not platform_ok or not native_ok) then return nil,'incompatible' end
-    -- A version-only rule cannot describe an unsupported OS or DF build label.
-    if not platform_ok and aw.probe{df=spec.df,dfhack=spec.dfhack,profile=spec.profile}.ok then
-        return nil,'incompatible'
-    end
-    -- Register before rejecting a new host so that doctor can explain it.
-    aw.register(ID, {version=version, optional={anvilweave='^1.1.1'},
-        compatibility=checks and spec or nil})
-    if not platform_ok then return nil,'incompatible' end
-    if checks and not aw.check(ID) then return nil,'blocked' end
-    -- A new AW release may approve the command interface independently of
-    -- the renderer. Command-only hosts must never reach native_module.
-    local basic=managed and not native_ok
-    if not native_ok and not basic then return nil,'incompatible' end
-    if not in_fortress then return nil, 'waiting_for_fortress',basic end
+    if aw.API~=1 or aw.COOP_API~=1 or aw.CLAIM_API~=1 or aw.HOST_API~=1
+            or aw.COMPAT_API~=1 or type(aw.probe)~='function'
+            or type(aw.smoothMovement)~='function' then return nil,'incompatible' end
+    local profiles=aw.hostProfiles()
+    if not profiles[MOTION] then return nil,'incompatible' end
+    local features={smooth_movement=feature(MOTION)}
+    if profiles[RENDERER] then features.native_gait=feature(RENDERER) end
+    -- Keep unreviewed hosts visible to doctor, without probing any DLL.
+    aw.register(ID,{version=version,requires={anvilweave='^1.30.0'},
+        compatibility={profile=MOTION,features=features}})
+    if not aw.check(ID) then return nil,'blocked' end
+    if not in_fortress then return nil,'waiting_for_fortress' end
     local m = aw.tryMod(ID, 1)
     if not m then return nil, 'blocked' end
-
+    if not m:canUse('smooth_movement') then return nil,'plugin_unavailable' end
     local bridge, rt = {}, host.runtime
+    function bridge.rendererPath()
+        if not features.native_gait or aw.COMPONENT_API~=1 or not m:canUse('native_gait') then return end
+        -- Profile approval does not describe the user's active graphics mode.
+        -- Keep the same guard for self-test, which bypasses normal startup.
+        local renderer=df.global.enabler and df.global.enabler.renderer
+        if not renderer or not tostring(renderer._type):find('renderer_2d',1,true) then return end
+        local component=aw.components()[RENDERER]
+        -- A valid older AW component may speak a different snapshot format.
+        -- Verify the ABI before loadlib and again on the returned module.
+        if component and component.state=='verified' and type(component.abi)=='table'
+                and native_abi and component.abi.walking==native_abi then
+            return reqscript('internal/dwarf-step/animation-events').renderer_path('walking')
+        end
+    end
+    local basic=not bridge.rendererPath()
     local resource=basic and SMOOTH or RESOURCE
     local group=not basic and aw.CLAIM_MANY_API==1 and {RESOURCE,SMOOTH}
     local feed=not basic and aw.BEHAVIOR_API==1 and reqscript('internal/dwarf-step/animation-events').new(m,aw) or nil
     bridge.basic=basic
-    if managed then bridge.readMovement=aw.smoothMovement end
+    bridge.readMovement=aw.smoothMovement
     function bridge.available()
-        if not checks then return true end
-        return m:canUse(basic and 'smooth_movement' or 'native_gait')
+        local ok,why=m:canUse('smooth_movement')
+        if not ok or basic then return ok,why end
+        return m:canUse('native_gait')
     end
     rt.motion=feed
     local mode, scheduled, requested = 'off', false, false

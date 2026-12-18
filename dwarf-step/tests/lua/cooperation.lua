@@ -8,11 +8,21 @@ local function setup(kind)
     local model=sandbox{skip_load=true,occupancy_snapshot=true}
     local env=model.env
     local c={id=ID,events={},features={},services={},claims=0,timers=0}
-    local aw={API=1,COOP_API=1,CLAIM_API=1,VERSION='1.1.1'}
+    local aw={API=1,COOP_API=1,CLAIM_API=1,VERSION='1.30.0',HOST_API=1,COMPAT_API=1,COMPONENT_API=1}
+    function aw.hostProfiles() return {['smooth-movement']={},['unit-renderer-v1']={}} end
+    function aw.components() return {['unit-renderer-v1']={state='verified',abi={walking='0.2.15'}}} end
+    function aw.probe() return {ok=true} end
+    function aw.smoothMovement()
+        return {enabled=model.base.enabled,flip=model.base.flip,zlevel=model.base.zlevel}
+    end
+    function aw.check() return true end
+    function c:canUse(key) return key=='native_gait' or key=='smooth_movement' end
     if kind=='legacy' then aw.VERSION='1.0.0';aw.COOP_API=nil;aw.CLAIM_API=nil end
     if kind=='no_loss' then aw.VERSION='1.1.0';aw.CLAIM_API=nil end
     function aw.register(id,spec)
-        assert(id==ID and spec.version==version and spec.optional.anvilweave)
+        assert(id==ID and spec.version==version and spec.requires.anvilweave)
+        assert(spec.compatibility.profile=='smooth-movement' and not spec.compatibility.df and not spec.compatibility.dfhack)
+        assert(spec.compatibility.features.native_gait.profile=='unit-renderer-v1')
         c.registered=true
     end
     function aw.tryMod(id,api)
@@ -85,6 +95,9 @@ local function setup(kind)
     local bridge=setmetatable({},{__index=env})
     env.reqscript=function(name)
         if name=='internal/dwarf-step/anvilweave' then return bridge end
+        if name=='internal/dwarf-step/animation-events' then
+            return {renderer_path=function() return 'mods/internal/anvilweave/unit-renderer-v1/dwarf-step-native.dll' end}
+        end
         assert(name=='anvilweave' and kind~='missing')
         if kind=='broken' then error('broken install') end
         return aw
@@ -103,14 +116,16 @@ local function setup(kind)
     return model,env,c
 end
 
-case('optional Walking bridge keeps the original collector when unavailable',function()
+case('Walking keeps settings and renderer untouched without a compatible AW bridge',function()
     for kind,reason in pairs{missing='missing',legacy='incompatible',no_loss='incompatible',
             broken='unavailable'} do
         local m,e,c=setup(kind)
         c:load()
         local info=e.get_status().anvilweave
         check(not info.connected and info.state==reason,kind..' reports the fallback reason')
-        check(m.enabled and m.scheduled['dwarf-step/snapshot'] and not c.timer,kind..' uses local frames')
+        check(not e.enable_step() and not m.enabled and not next(m.scheduled) and not c.timer,kind..' stays idle')
+        check(m.loads==0 and not next(m.commands),kind..' no native or plugin startup')
+        check(not pcall(c.command,c,'self-test') and m.loads==0,kind..' rejects manual DLL load')
         check(not c.lost and not next(c.features) and not next(c.services),kind..' has no stale API')
         assert(e.shutdown())
         check(not m.enabled and not next(m.scheduled),kind..' shuts down normally')

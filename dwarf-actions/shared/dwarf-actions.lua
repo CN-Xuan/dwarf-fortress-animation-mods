@@ -1,14 +1,23 @@
 --@ module = true
 local overlay=require('plugins.overlay')
 local json=require('json')
-local eventful=require('plugins.eventful')
+-- Damage and report notifications are optional. Missing eventful must not
+-- prevent the toolbar from loading or the speed cap from being restored.
+local events_ok,eventful=pcall(function()
+    local plugin=require('plugins.eventful')
+    if plugin.onUnitAttack and plugin.onReport and type(plugin.enableEvent)=='function'
+            and plugin.eventType.UNIT_ATTACK and plugin.eventType.REPORT then
+        return plugin
+    end
+end)
+if not events_ok then eventful=nil end
 local combat=reqscript('internal/dwarf-actions/combat')
 local sites=reqscript('internal/dwarf-actions/workshops')
 local activity=reqscript('internal/dwarf-actions/activity')
 local speed=reqscript('internal/dwarf-actions/speed')
 local walk_mode=reqscript('internal/dwarf-actions/walk-mode')
 local NAME='dwarf-actions.whole'
-local VERSION='0.8.2'
+local VERSION='0.8.3'
 local CONFIG=dfhack.getConfigPath()..'/dwarf-actions.json'
 if runtime and runtime.version~=VERSION then
     if reset then pcall(reset) end
@@ -36,6 +45,7 @@ local function save_setting(key,value)
     if not ok then settings[key]=old;error(err) end
 end
 local function clear_events()
+    if not eventful then return end
     eventful.onUnitAttack['dwarf-actions']=nil
     eventful.onReport['dwarf-actions']=nil
 end
@@ -65,9 +75,7 @@ function stop()
     if runtime.cooperation then runtime.cooperation.release() end
 end
 local function can_render()
-    if runtime.host_error then return false end
-    if runtime.cooperation then return runtime.cooperation.acquire() end
-    return runtime.aw_state~='blocked'
+    return not runtime.host_error and runtime.cooperation and runtime.cooperation.acquire()
 end
 function cooperation_status()
     if runtime.cooperation then return runtime.cooperation.report() end
@@ -348,7 +356,7 @@ local function draw()
     runtime.waiting=nil
     runtime.renderer_mode=generation and 'integrated' or 'standalone'
     if not settings.work and not settings.combat and not runtime.speaker and not runtime.last_publish then return end
-    if settings.combat and not eventful.onUnitAttack['dwarf-actions'] then
+    if settings.combat and eventful and not eventful.onUnitAttack['dwarf-actions'] then
         eventful.onUnitAttack['dwarf-actions']=on_wound
         eventful.enableEvent(eventful.eventType.UNIT_ATTACK,1)
         eventful.onReport['dwarf-actions']=on_combat_report
@@ -516,6 +524,7 @@ function change_setting(key,value)
 end
 Controls=defclass(Controls,speed.Speed)
 function Controls:walk_mode()
+    if runtime.host_error or not runtime.cooperation then return 'speed_only',false end
     return walk_mode.current() or (settings.walk and 'walking' or 'vanilla'),
         runtime.enabled and overlay.isOverlayEnabled(NAME)
 end
@@ -543,8 +552,7 @@ local function connect()
         return module.connect(_ENV,VERSION,walk_mode,
             dfhack.isMapLoaded() and dfhack.world.isFortressMode())
     end)
-    -- Only a known missing or incompatible library permits unmanaged drawing.
-    -- A failed registration may mean another renderer already owns the slot.
+    -- The speed controls never require a renderer or a resource claim.
     if ok then
         runtime.cooperation=bridge
         runtime.aw_state=reason
@@ -569,7 +577,11 @@ end
 if not runtime.discovered then connect();runtime.discovered=true end
 if dfhack_flags.module then return end
 local args={...}
-if args[1]=='on' or args[1]=='off' then
+if args[1]=='speed' then
+    local ok,why=speed.set_speed(args[2])
+    if not ok then qerror(why) end
+    print('Dwarf Actions simulation cap '..tostring(df.global.enabler.fps))
+elseif args[1]=='on' or args[1]=='off' then
     change_setting('enabled',args[1]=='on')
     print('Dwarf Actions '..args[1])
 elseif args[1]=='anvilweave' then
@@ -595,10 +607,12 @@ elseif not args[1] or args[1]=='status' then
     for _ in pairs(runtime.combat) do attackers=attackers+1 end
     print(json.encode{version=VERSION,enabled=runtime.enabled,combat_attackers=attackers,
         publishes=runtime.publishes,renderer=runtime.bridge and runtime.renderer_mode or nil,
+        speed_only=runtime.host_error~=nil or not runtime.cooperation,
+        speed_cap=df.global.enabler and df.global.enabler.fps,
         walk_mode=walk_mode.current(),walking=walk_mode.status(),settings=settings,
         anvilweave=cooperation_status(),gestures=runtime.gestures or 0,
         waiting=runtime.waiting,error=runtime.error or runtime.host_error,
         mining=runtime.mining or 'vanilla',work=runtime.work or 'auto',combat_hits=runtime.hits_confirmed,
         combat_misses=runtime.misses_confirmed,
         native=runtime.bridge and runtime.bridge.work_status() or nil})
-else print('dwarf-actions on | off | status | anvilweave | walk on/off | work on/off | combat on/off | talk on/off | walk angle/duration/facing/creatures/lower <value> | mining ghost/vanilla | work auto/vanilla/flash/ghost') end
+else print('dwarf-actions on | off | status | anvilweave | speed 0.3x/0.5x/1x/2x/reset | walk on/off | work on/off | combat on/off | talk on/off | walk angle/duration/facing/creatures/lower <value> | mining ghost/vanilla | work auto/vanilla/flash/ghost') end

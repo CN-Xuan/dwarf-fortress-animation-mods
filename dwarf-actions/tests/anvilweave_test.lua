@@ -17,8 +17,9 @@ assert(select(2,connect(true))=='incompatible')
 aw.CLAIM_API=1
 function aw.register(key,meta)
     assert(key==id and meta.version=='0.8.1' and meta.optional.anvilweave=='^1.1.1')
-    if aw.COMPAT_API then
-        assert(meta.compatibility.dfhack=='>=53.17-r1 <=53.17-r2')
+    if aw.HOST_API then
+        assert(not meta.compatibility.dfhack and not meta.compatibility.df)
+        assert(meta.compatibility.features.native_renderer.profile=='unit-renderer-v1')
         assert(meta.compatibility.features.native_renderer.plugins['smooth-movement'])
     else assert(not meta.compatibility) end
 end
@@ -28,13 +29,19 @@ local _,reason,detail=connect(true)
 assert(reason=='blocked' and detail=='duplicate ID')
 function aw.tryMod(key,api) assert(key==id and api==1);return m end
 aw.COMPAT_API=1
+assert(select(2,connect(true))=='speed_only')
+aw.HOST_API,aw.COMPONENT_API=1,1
+function aw.hostProfiles() return {['unit-renderer-v1']={}} end
 function m:canUse(feature)
     assert(feature=='native_renderer')
     return self.plugin==true,'missing plugin'
 end
 local blocked,state,why=connect(true)
-assert(not blocked and state=='blocked' and why=='missing plugin' and not m.owner)
+assert(not blocked and state=='speed_only' and why=='missing plugin' and not m.owner)
 m.plugin=true
+rt.host_error='renderer not approved'
+assert(select(2,connect(true))=='speed_only' and not m.owner)
+rt.host_error=nil
 function m:feature(key,label,get,set) features[key]={get=get,set=set} end
 function m:enabled(key)
     assert(not self.stale and self.busy~=key)

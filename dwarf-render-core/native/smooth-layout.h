@@ -25,6 +25,13 @@ static const SmoothLayout smooth_builds[] = {
         .shift_ratio=0x1dc40, .sync=0x1e3d0, .context=0x1fc50, .readable_fn=0x1ff30,
         .copy=0x574b8, .copy_ex=0x57558, .revision=0x57578, .previous_viewport=0x57580,
         .proxy_byte=0xb0, .tick_byte=0x5e, .readable_byte=0xe7, .ramp_byte=0xdc,
+    },{
+        .release="53.18-r1", .sha256="6daefc48000376b5822af9877f870ad084ea39c711e1ba9aaa24209b782bb811",
+        .collect=0x186c0, .stage=0x1acc0, .proxy=0x1af40, .draw_all=0x1b0a0, .movement=0x1b940, .redraw=0x1c8f0,
+        .render=0x1cc90, .tick_call=0x1cd14, .readable_return=0x1cf49, .ramp_gate=0x1cfa4, .ramp_resume=0x1d006,
+        .shift_ratio=0x1dc40, .sync=0x1e3d0, .context=0x1fc50, .readable_fn=0x1ff30,
+        .copy=0x57550, .copy_ex=0x57558, .revision=0x57578, .previous_viewport=0x57580,
+        .proxy_byte=0xb0, .tick_byte=0x5e, .readable_byte=0xe7, .ramp_byte=0xdc,
     }
 };
 static const SmoothLayout *active_layout;

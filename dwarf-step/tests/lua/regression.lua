@@ -26,6 +26,7 @@ local function sandbox(options)
     -- also embedded in Actions. The historical fixtures used a literal.
     local expected_version=assert(source_text:match("local VERSION = host and host%.version or '([^']+)'")
         or source_text:match("local VERSION = '([^']+)'"), 'Missing standalone Walking version')
+    if source_text:find('local NATIVE_ABI',1,true) then expected_version='0.2.15' end
     -- Archived comparison scripts use the game and DFHack versions they shipped with.
     local archived=source_text:find('53.16-r3',1,true)~=nil
     local fixture_df=archived and 'v0.53.16 win64 STEAM' or 'v0.53.17 win64 STEAM'
@@ -134,6 +135,28 @@ local function sandbox(options)
             return '',0
         end}
     env.qerror=error
+    -- Keep the animation and persistence cases independent of the registry.
+    -- The cooperation and compatibility suites replace this stub with the
+    -- real bridge and test policy decisions independently.
+    if not options.script_path and not options.no_aw then
+        model.bridge={connect=function(_,_,_,start)
+            return {
+                available=function() return not model.deny,'AW denied the renderer' end,
+                readMovement=function()
+                    if model.unreadable then return nil,'Movement status unavailable' end
+                    return clone(model.base)
+                end,
+                rendererPath=function() return 'C:/qa/AW/unit-renderer-v1/dwarf-step-native.dll' end,
+                report=function() return {connected=true} end,
+                start=function() return start(false) end,
+                stop=function() end,
+            }
+        end}
+        env.reqscript=function(name)
+            assert(name=='internal/dwarf-step/anvilweave')
+            return model.bridge
+        end
+    end
     env.df.global.world.units=setmetatable({}, {__index=function(_,key)if key=='active'then return model.citizens end end})
     model.reload=function()
         assert(loadfile(options.script_path or script_path,'t',env))()
@@ -148,6 +171,16 @@ end
 local function case(name,fn)
     local before=checks;fn();cases[#cases+1]={name=name,checks=checks-before}
 end
+
+case('unreadable AW movement state leaves plugin settings untouched',function()
+    local m=sandbox()
+    m.map=true
+    m.unreadable=true
+    m.base.enabled=true
+    m.base.flip=true
+    check(not m.env.enable_step(),'require a complete movement snapshot')
+    check(m.base.enabled and m.base.flip and #m.commands==0,'no direct status parsing or writes')
+end)
 
 case('foot status graphics are resolved on activation and reload',function()
     local m=sandbox();m.map=true;check(m.env.enable_step(),'start status follow')
@@ -188,6 +221,23 @@ case('activation failures roll back upstream options',function()
         check(not m.enabled and not m.env.runtime.active and next(m.scheduled)==nil,'failed start leaves no active callback')
     end
 end)
+case('world unload retries a failed map cleanup without a live claim',function()
+    local m=sandbox()
+    m.map=true
+    m.base={enabled=false,flip=true,zlevel=true}
+    check(m.env.enable_step(),'start before unloading')
+    m.map=false
+    m.unreadable=true
+    local writes=#m.commands
+    m.env.dfhack.onStateChange.dwarf_step(102)
+    local rt=m.env.runtime
+    check(not rt.cooperation and rt.prior and rt.prior_reader and rt.restore_error,'reader kept for retry')
+    check(#m.commands==writes,'unknown state was not overwritten')
+    m.unreadable=false
+    m.env.dfhack.onStateChange.dwarf_step(103)
+    check(not m.base.enabled and m.base.flip and m.base.zlevel,'original options restored')
+    check(not rt.prior and not rt.prior_reader and not rt.restore_error,'cleanup complete')
+end)
 case('failed restoration retains the original state for retry',function()
     local m=sandbox();m.map=true;m.base={enabled=true,flip=true,zlevel=true};check(m.env.enable_step(),'start')
     m.fail_command='smooth-movement flip on';check(not m.env.shutdown(),'restore reports failure')
@@ -223,18 +273,10 @@ case('settings write/rename failure preserves complete prior file',function()
     check(m.files[CONFIG].angle==8 and m.env.preferences.angle==8,'old file restored')
     check(m.files[CONFIG..'.tmp']==nil,'temporary file removed')
 end)
-case('strict compatibility fails before loading or changing base',function()
-    local baseline=sandbox()
-    local df_version=baseline.env.dfhack.getDFVersion()
-    local hack_version=baseline.env.dfhack.getDFHackVersion()
-    for _,option in ipairs{{'platform','linux'},{'df_version',df_version:find('53.17',1,true) and '53.16' or '53.17'},
-            {'df_version','53.18'},{'df_version','v0.53.17 win64 STEAM experimental'},
-            {'hack_version',hack_version=='53.17-r1' and '53.16-r3' or '53.17-r1'},
-            {'hack_version','53.17-r3'},{'hack_version','53.17-r02'},{'hack_version','53.17-r2rc1'}} do
-        local m=sandbox();m.map=true;m[option[1]]=option[2]
-        check(not m.env.enable_step(),'unsupported runtime refused')
-        check(m.loads==0 and #m.commands==0,'unsupported environment untouched')
-    end
+case('denied compatibility fails before loading or changing base',function()
+    local denied=sandbox();denied.map=true;denied.deny=true
+    check(not denied.env.enable_step(),'unsupported runtime refused')
+    check(denied.loads==0 and #denied.commands==0,'unsupported environment untouched')
     local m=sandbox();m.map=true;m.env.df.global.enabler.renderer._type='renderer_opengl'
     check(not m.env.enable_step() and m.loads==0,'unsupported renderer refused')
 end)
@@ -753,6 +795,11 @@ local function official_script_loader(model)
         end})
     end
     assert(load('local base_env=...;\n'..source_block,'@'..source_file..':command-loader','t',env))(env)
+    local reqscript=env.reqscript
+    env.reqscript=function(name)
+        if name=='internal/dwarf-step/anvilweave' then return model.bridge end
+        return reqscript(name)
+    end
     return env.dfhack,legacy,canonical
 end
 case('optional facing defaults migration persistence and live rollback',function()
@@ -893,10 +940,10 @@ case('canonical command works and removed legacy entry cannot resolve',function(
 end)
 
 if stable_patch and stable_patch>=12 then
-    if stable_patch>=14 then
-        case('standalone native startup on both releases without AW',function()
+    if stable_patch>=16 then
+        case('no native fallback without AW, even on a previously approved host',function()
             for _,release in ipairs{'53.17-r1','53.17-r2'} do
-                local model=sandbox{skip_load=true}
+                local model=sandbox{skip_load=true,no_aw=true}
                 model.hack_version=release
                 model.reload()
                 check(model.loads==0 and not next(model.commands),'title stays inert')
@@ -904,10 +951,9 @@ if stable_patch and stable_patch>=12 then
                 local env=model.env
                 env.dfhack.onStateChange.dwarf_step(env.SC_MAP_LOADED)
                 local s=env.get_status()
-                check(s.enabled and s.renderer_mode=='native_gait' and s.native.active,'native movement '..release)
-                check(model.loads==1 and model.installs==1,'one renderer')
-                check(env.set_angle(6) and env.set_duration(225) and env.set_creatures(false),'native options')
-                check(env.shutdown() and not model.base.enabled and not next(model.scheduled),'full release')
+                check(not s.enabled and s.renderer_mode=='unsupported','inactive without AW '..release)
+                check(not env.enable_step() and model.loads==0 and not model.installs,'no unverified renderer')
+                check(not model.base.enabled and not next(model.scheduled),'no local frame driver')
             end
         end)
     end

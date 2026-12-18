@@ -1,32 +1,32 @@
-# Dwarf Walking 0.2.15
+# Dwarf Walking 0.2.16
 
 由月之神社同人社区开发维护。 [社团官网](https://byayoi.org/)
 
 <img src="preview.png" alt="Dwarf Walking" width="320">
 
-按住鼠标中键拖动画面时，普通动物会继续平滑移动，猫狗会小跳，双足类人生物会交替迈步。可见下层、坡道和相连楼梯也支持这些动作。多个生物挤在同一格、画面被遮挡或切换观察楼层时，无法确认路径的动作会跳过。
+Dwarf Walking 让单位在格子间平滑移动。可用 `dwarf-walking facing off` 关闭方向翻转，`dwarf-walking lower off` 关闭下层动画。
 
-`dwarf-walking creatures off` 关闭其他类人生物的迈步和猫狗的小跳，保留基础平滑移动。`dwarf-walking lower off` 关闭可见下层动画。
+**本版需要 AnvilWeave 1.30 或更高的 1.x 版本，以及已加载的 DFHack smooth-movement 插件。** 请使用通过 AW 验证的游戏和 DFHack 组合，更新后完整重启。将 ZIP 解压到游戏的 mods 目录，确认存在 `mods/dwarf-walking/info.txt`，避免同时安装两份。
 
-适用于 Windows x64、Steam DF 53.17 和 SDL 2D。关闭游戏，将 ZIP 解压到游戏的 mods 目录，确认存在 `mods/dwarf-walking/info.txt`。已通过创意工坊订阅的玩家请等待 Steam 下载完成，避免同时安装两份。完整重启 DFHack，进入要塞后用 `dwarf-walking status` 检查 `renderer_mode`。
+进入要塞后用 `dwarf-walking status` 检查 `renderer_mode`。兼容性由 AW 主机清单决定，本包不含 DLL，也不会使用旧目录中残留的渲染器。
 
 | 环境 | 模式 | 功能 |
 | --- | --- | --- |
-| DFHack 53.17-r1、53.17-r2 | `native_gait` | 自带完整步态、朝向、角度、时长、其他生物和可见下层动画。AW 可选。 |
-| 未来由 AW 验证的相同游戏版本 | `native_gait` | 需要 AW 同时提供匹配的原生渲染器和对应的兼容性声明。 |
-| 未来仅通过 AW 平滑移动验证的版本 | `smooth_movement` | 仅保留平滑移动、朝向和下层动画，暂停自定义步态、宠物跳跃和步态快照。 |
+| AW 通过平滑移动验证 | `smooth_movement` | 平滑移动、朝向、下层动画。仅占用 `dwarf.smooth_movement`，让出时恢复原设置。 |
+| AW 同时验证并提供匹配的原生组件，使用 SDL 2D | `native_gait` | 增加交替迈步、步态角度、时长、宠物跳跃和步态快照。 |
+| 缺少前置、插件或验证 | `unsupported` | 停止启动，可用 `anvilweave doctor` 排查。 |
 
-AW 1.29 没有内置原生渲染器。支持主机清单的 AW 可单独验证 `smooth-movement` 命令。基础模式只申请 `dwarf.smooth_movement`，停止或让出时恢复原设置。未知环境不会载入旧 DLL。
+Walking 0.2.16 使用 0.2.15 版渲染器接口。AW 未报告组件接口版本、版本不符或仅支持平滑移动时，保留基础模式。原生模式下，可使用 `dwarf-walking creatures off` 关闭其他类人生物的迈步和猫狗的小跳。可见下层、坡道和相连楼梯也支持这些动作。多个生物挤在同一格或视野被遮挡时，无法确认路径的动作会跳过。
 
 两个模式都沿用 `dfhack-config/dwarf-step.json`。清理 AW 客户端后可运行 `dwarf-walking anvilweave` 重新连接。
 
 ## 原生步态与动作协调
 
-独立版可单独运行。安装 AnvilWeave 1.1.1 或更高的 1.x 版本后，可用 `anvilweave ui features dwarf_step` 控制步态、朝向、其他生物和可见下层。
+可用 `anvilweave ui features dwarf_step` 控制当前模式提供的选项。
 
 Actions 0.8 内置行走，接管时请使用它自己的控制项。独立版在已接入前置且偏好开启时等待接手。其他绘制者可通过 `dwarf.pose` 协调，Walking 优先级 10。同步释放失败时请检查申请的第三个返回值，不要强行启动绘制。
 
-使用 AnvilWeave 1.2 时，独立版一起申请 `dwarf.pose` 和 `dwarf.smooth_movement`。只有获准绘制的一方订阅移动开始、停止、步进、转向和跨层事件。视野切换时，连续的同层移动可以沿用原来的左右脚顺序。原生逐帧采集仍核对位置、坡道、楼梯、宠物和其他居民。延迟的事件不会重复迈步。
+原生模式一起申请 `dwarf.pose` 和 `dwarf.smooth_movement`。只有获准绘制的一方订阅移动开始、停止、步进、转向和跨层事件。视野切换时，连续的同层移动可以沿用原来的左右脚顺序。原生逐帧采集仍核对位置、坡道、楼梯、宠物和其他居民。延迟的事件不会重复迈步。
 
 `dwarf-walking status` 中的 `anvilweave.behavior` 在监听时显示 `active`，待命时为 `idle`，旧库为 `standalone`。监听失效后显示 `unavailable`，继续逐帧采集。运行 `dwarf-walking anvilweave` 重试。`steps` 仅累计与实测起终点吻合的步进通知，`resumed` 统计重新进入采集范围后沿用步序的次数。
 
@@ -41,4 +41,4 @@ With AnvilWeave 1.2 the visible `gait` snapshot can include `moving`, `direction
 
 ## Compatibility summary
 
-Full native gait runs on DFHack 53.17-r1 and 53.17-r2 with or without AW. Later AW builds can supply a matching renderer for an approved host. Command-only support enables basic movement without custom gait. Restart the game after updating. Actions includes Walking and takes priority.
+Requires AnvilWeave 1.30+ (API 1) and a loaded smooth-movement plugin on an approved host. Run `dwarf-walking status` in a fortress. Basic mode enables smooth movement, facing and lower-floor animation. Native gait additionally requires SDL 2D and a verified AW unit renderer reporting Walking ABI 0.2.15. Missing or older ABI information keeps Walking in basic mode. Walking ships no DLL. Restart the game after updating. Actions takes priority when its renderer is active.

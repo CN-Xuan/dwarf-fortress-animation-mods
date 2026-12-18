@@ -19,18 +19,18 @@ the displayed floor via a ramp or connected stairs. Other creatures move
 smoothly without a lean or hop. The lower option defaults to on and can be
 toggled independently.
 
-Native gait requires Windows x64, DF 53.17, DFHack 53.17-r1 or 53.17-r2
-and the corresponding smooth-movement build. AnvilWeave is optional.
-On a later build approved by AnvilWeave's smooth-movement profile only
-smooth movement, facing and lower floors are available. Restart DF after
-installing, updating or removing this native mod.
+Requires AnvilWeave and its approved smooth-movement plugin.
+Without a verified AW renderer on this host, only smooth movement,
+facing and lower floors are available. Restart DF after updating.
 ]====]
 
 -- The Actions package loads this file in a private environment. Only the
 -- standalone command registers map callbacks and starts itself.
 local host=...
 if type(host)~='table' or not host.renderer then host=nil end
-local VERSION = host and host.version or '0.2.15'
+local VERSION = host and host.version or '0.2.16'
+-- The Lua package can change independently of the AW component's ABI.
+local NATIVE_ABI = host and (host.renderer.version or host.version) or '0.2.15'
 ACTIONS_HANDOFF = 1
 local FLOOR_STEP_SNAPSHOT_MS = 400
 local SMOOTH_GAIT = 3
@@ -171,44 +171,19 @@ local function save_preferences(changes)
     return persist(next_preferences)
 end
 
-local function platform()
-    local os_type = tostring(dfhack.getOSType()):lower()
-    if os_type ~= 'windows' and os_type ~= 'win32' and os_type ~= 'win64' then
-        return false, 'Dwarf Walking currently supports Windows x64 only.'
-    end
-    local version = dfhack.getDFVersion()
-    if version ~= 'v0.53.17 win64 STEAM' and version ~= '53.17' then
-        return false, 'Dwarf Walking requires DF 53.17; detected '..tostring(version)..'.'
-    end
-    return true
-end
-
--- The native renderer also verifies the loaded plugin before installing.
--- Do not infer support from AW's command profile or a numeric range.
-local function aw_path()
-    if host or not reqscript then return end
-    local ok,file=pcall(function()
-        return reqscript('internal/dwarf-step/animation-events').renderer_path('walking')
-    end)
-    if ok then return file end
-end
-
-local function bundled(release)
-    return release=='53.17-r1' or release=='53.17-r2'
-end
-
-local function native_release(release)
-    if bundled(release) then return true end
-    if host then return host.renderer.supported() end
-    return aw_path()~=nil
-end
-
 local function compatible()
-    local ok,why=platform()
-    if not ok then return false,why end
-    local hack=dfhack.getDFHackVersion()
-    if native_release(hack) or (not host and runtime.basic and hack==runtime.basic_release) then return true end
-    return false,'Dwarf Walking native gait requires DFHack 53.17-r1 or 53.17-r2. Basic movement requires a supported AnvilWeave host profile. Detected '..tostring(hack)..'.'
+    -- Embedded Actions owns its own AW checks and its own renderer.
+    if host then return host.renderer.supported() end
+    if runtime.cooperation then
+        if not runtime.cooperation.report().connected then
+            return false,'Run dwarf-walking anvilweave to reconnect.'
+        end
+        return runtime.cooperation.available()
+    end
+    local reason=runtime.aw_state and runtime.aw_state.state
+    if reason=='waiting_for_fortress' then return false,'Load a fortress first.' end
+    return false,'AnvilWeave and a supported smooth-movement plugin are required ('..
+        tostring(reason)..'). Check anvilweave doctor.'
 end
 
 local function ready()
@@ -220,15 +195,15 @@ local function command(...)
     return code == 0, text
 end
 
-local function read_base()
-    if runtime.cooperation and runtime.cooperation.readMovement then
-        return assert(runtime.cooperation.readMovement())
-    end
-    local ok, text = command('smooth-movement')
-    if not ok then error('smooth-movement is unavailable: '..tostring(text)) end
-    return {enabled=text:find('smooth-movement: enabled', 1, true) ~= nil,
-        flip=text:find('sprite flipping: on', 1, true) ~= nil,
-        zlevel=text:find('lower z-level animation: on', 1, true) ~= nil}
+local function read_base(reader)
+    reader = reader or (host and host.renderer.readMovement)
+        or (runtime.cooperation and runtime.cooperation.readMovement)
+    assert(reader, 'AnvilWeave movement status is unavailable.')
+    local state, why = reader()
+    assert(type(state)=='table' and type(state.enabled)=='boolean' and
+        type(state.flip)=='boolean' and type(state.zlevel)=='boolean',
+        why or 'Incomplete movement status from AnvilWeave.')
+    return state, reader
 end
 
 local function must_command(...)
@@ -237,29 +212,26 @@ local function must_command(...)
 end
 
 local function native_module()
-    if not platform() or not native_release(dfhack.getDFHackVersion()) then
-        error('The native gait renderer requires Windows DF 53.17 with DFHack 53.17-r1 or 53.17-r2.')
-    end
-    if host and not runtime.native then
-        runtime.native=host.renderer.native()
-        runtime.native_path=host.renderer.path and host.renderer.path() or host.path
-    end
-    if not runtime.native then
-        local script = dfhack.findScript('dwarf-walking')
-        if type(script) ~= 'string' then error('Cannot locate the installed Dwarf Walking script.') end
-        local directory = script:gsub('\\', '/'):match('^(.*)/[^/]+$')
-        if not directory then error('Cannot locate the Dwarf Walking mod directory.') end
-        local path = aw_path()
-        if not path then
-            assert(bundled(dfhack.getDFHackVersion()),'AW renderer is unavailable')
-            path=directory..'/internal/dwarf-step/dwarf-step-native.dll'
+    assert(compatible())
+    if host then
+        if not runtime.native then
+            runtime.native=host.renderer.native()
+            runtime.native_path=host.renderer.path and host.renderer.path() or host.path
         end
-        local loader, err = package.loadlib(path, 'luaopen_dwarf_step_native')
-        if not loader then error('Cannot load the native mod. Restart after installing the complete Windows package: '..tostring(err)) end
-        runtime.native = loader()
-        runtime.native_path = path
+    else
+        -- Check again for manual self-test and after a renderer handoff.
+        local path=assert(not runtime.basic and runtime.cooperation.rendererPath(),
+            'AnvilWeave has not verified a native gait renderer for this host.')
+        if runtime.native then
+            assert(runtime.native_path==path,'AW renderer changed. Restart DFHack.')
+        else
+            local loader, err = package.loadlib(path, 'luaopen_dwarf_step_native')
+            if not loader then error('Cannot load the AW renderer: '..tostring(err)) end
+            runtime.native = loader()
+            runtime.native_path = path
+        end
     end
-    if type(runtime.native) ~= 'table' or runtime.native.status().version ~= VERSION
+    if type(runtime.native) ~= 'table' or runtime.native.status().version ~= NATIVE_ABI
         or not runtime.native.status().viewport_guard or not runtime.native.status().animation_timing
         or not runtime.native.status().viewport_live_binding or not runtime.native.status().viewport_continuity
         or not runtime.native.status().empty_frame_guard or not runtime.native.status().late_empty_frame_guard or not runtime.native.status().complete_frame_reuse or not runtime.native.status().terrain_pan_sync
@@ -273,7 +245,7 @@ local function restore_base(respect_external_disable)
     local prior = runtime.prior
     if not prior then return true end
     local ok, err = pcall(function()
-        local current = read_base()
+        local current = read_base(runtime.prior_reader)
         if respect_external_disable and not current.enabled then return end
         -- Enable first: upstream resets its two options when enabled.
         if prior.enabled then
@@ -286,7 +258,10 @@ local function restore_base(respect_external_disable)
             must_command('smooth-movement', 'zlevel', prior.zlevel and 'on' or 'off')
         end
     end)
-    if ok then runtime.prior = nil; runtime.restore_error = nil; return true end
+    if ok then
+        runtime.prior, runtime.prior_reader, runtime.restore_error = nil, nil, nil
+        return true
+    end
     runtime.restore_error = tostring(err)
     -- Retain the original snapshot so another off/unload can retry.
     return false, runtime.restore_error
@@ -633,9 +608,11 @@ local function start_renderer(managed)
     local supported, why = compatible()
     if not supported then return false, why end
     if not ready() then return false, 'Load a fortress map before starting Dwarf Walking.' end
-    local renderer = df.global.enabler and df.global.enabler.renderer
-    if not renderer or not tostring(renderer._type):find('renderer_2d', 1, true) then
-        return false, 'Dwarf Walking requires the SDL 2D renderer.'
+    if not runtime.basic then
+        local renderer = df.global.enabler and df.global.enabler.renderer
+        if not renderer or not tostring(renderer._type):find('renderer_2d', 1, true) then
+            return false, 'Native gait requires the SDL 2D renderer.'
+        end
     end
     if runtime.prior then
         local restored, restore_error = restore_base()
@@ -649,7 +626,9 @@ local function start_renderer(managed)
         else n=native_module() end
         -- Capture before changing *any* upstream setting. Every failure path
         -- below rolls back this complete snapshot, including failed install.
-        runtime.prior = read_base()
+        -- The map's claims may be gone before unload cleanup. Retain only
+        -- the host status reader until restoration (or a retry) succeeds.
+        runtime.prior, runtime.prior_reader = read_base()
         if not runtime.prior.enabled then must_command('enable', 'smooth-movement') end
         must_command('smooth-movement', 'flip', preferences.facing and 'on' or 'off')
         must_command('smooth-movement', 'zlevel', runtime.basic and preferences.lower and 'on' or 'off')
@@ -818,17 +797,16 @@ local function connect()
     runtime.motion=nil
     runtime.cooperation = nil
     runtime.basic=false
-    runtime.basic_release=nil
     local loaded, module = pcall(reqscript, 'internal/dwarf-step/anvilweave')
     if not loaded or type(module)~='table' or type(module.connect)~='function' then
         runtime.aw_state = {connected=false, state='unavailable'}
         return
     end
     local ok, bridge, reason, basic = pcall(module.connect, _ENV, VERSION, ready(),
-        start_renderer, stop_renderer, load_preferences,platform(),native_release(dfhack.getDFHackVersion()))
+        start_renderer, stop_renderer, load_preferences,NATIVE_ABI)
     runtime.cooperation = ok and bridge or nil
     runtime.basic=ok and basic==true
-    if runtime.basic then runtime.basic_release=dfhack.getDFHackVersion() end
+    if runtime.basic and not runtime.release_pending then runtime.native,runtime.native_path=nil,nil end
     runtime.aw_state = {connected=false, state=ok and reason or 'unavailable'}
 end
 

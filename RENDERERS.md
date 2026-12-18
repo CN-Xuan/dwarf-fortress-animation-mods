@@ -1,34 +1,38 @@
-# Optional native rendering through AnvilWeave
+# Native rendering through AnvilWeave
 
-Dwarf Actions 0.8.2 and Dwarf Walking 0.2.15 include native support for Windows x64, Steam DF 53.17, DFHack 53.17-r1 and 53.17-r2, SDL 2D. Existing AW 1.29 installations keep using the bundled renderers. Updating AW alone cannot retrofit older animation clients.
+Dwarf Actions 0.8.3 and Dwarf Walking 0.2.16 ship as Lua clients. AnvilWeave (AW) supplies the only eligible native renderer files. A DLL left over from an older client is never a fallback.
 
-## Contract for AW maintainers
+| Client | Key in the verified component's `abi` table | Required ABI | AW file | Lua entry point |
+| --- | --- | --- | --- | --- |
+| Actions 0.8.3 | `actions` | `0.8.2` | `dwarf-actions-renderer.dll` | `luaopen_dwarf_actions_renderer` |
+| Walking 0.2.16 | `walking` | `0.2.15` | `dwarf-step-native.dll` | `luaopen_dwarf_step_native` |
 
-The clients recognize a future AW host profile named `unit-renderer-v1`. The contract was exercised in a private 1.30 development build. The public AW 1.29 package does not ship these binaries.
+## Client checks
 
-1. Maintain the platform and game version checks in each client. AW must explicitly approve the exact host for both `unit-renderer-v1` and `smooth-movement`. Approval of `fortress-lua` does not apply.
-2. Build both DLLs from the shared render core, preserving the client's version, Lua exports and feature checks. Update the smooth-movement hash, layout and validation tests together for each supported plugin build.
-3. Stage only trusted binaries and notices in the AW package. Use a fresh development copy of AW. From this repository, run the following after building both mods.
+1. AW must approve the host for both `smooth-movement` and `unit-renderer-v1`. The smooth-movement plugin must be loaded. Native modes require Windows x64 and SDL 2D.
+2. Before loading, check `aw.components()['unit-renderer-v1']`. The component must report `state == 'verified'` and the exact ABI for the client. A verified package for Actions 0.8.1 and Walking 0.2.14 does not qualify.
+3. Use only the fixed file under AW's `scripts_modinstalled/internal/anvilweave/unit-renderer-v1/`. The returned module must pass the client's version and feature checks. The native install path also validates the smooth-movement binary.
+
+If native verification fails, Actions keeps the speed controls and leaves animation resources free. Walking can still use basic smooth movement when AW approves the plugin. Without AW, Walking stays inactive. Fully restart DFHack after changing native packages.
+
+## Build renderer candidates
+
+The ordinary `Build.ps1` command packages Lua clients. For native development, install [Zig 0.13.0](https://ziglang.org/download/) and PowerShell 7.3 or later. Put Zig on PATH or pass `-Zig` with the path to the executable. Build both renderers into a fresh directory.
 
 ```powershell
-./Stage-Renderers.ps1 -Mods ./build/mods -AnvilWeave ./staging/anvilweave
+./Build.ps1 -Mod Both -RenderersOnly -OutputDirectory build/renderer-candidates
 ```
 
-The script copies the two binaries and license notices into `scripts_modinstalled/internal/anvilweave/unit-renderer-v1/`. Use the actual directory containing both mod folders for `-Mods`. It leaves the AW policy unchanged. Include the files in AW's packaging checks and manifest before distribution.
+This runs the shared render core's native self-tests. The `native/` directory contains the compiler outputs and build records. The `components/` directory contains the two staging trees with DLLs and license notices. Keep those trees out of the game's `mods/` directory.
 
-| File | Lua entry point | Client version |
-| --- | --- | --- |
-| `dwarf-actions-renderer.dll` | `luaopen_dwarf_actions_renderer` | 0.8.2 |
-| `dwarf-step-native.dll` | `luaopen_dwarf_step_native` | 0.2.15 |
+## Validate in a private AW build
 
-Test each proposed host in a private copy. For example, the following entry in AW's `host-policies.lua` was tested alongside the existing smooth-movement profile.
+Use a fresh development copy of AW that has its host policy file and no existing `unit-renderer-v1/` directory. From this repository run the staging command.
 
-```lua
-['unit-renderer-v1'] = {
-    {platform='windows', df='53.17', releases={'53.17-r2'}},
-},
+```powershell
+./Stage-Renderers.ps1 -Mods ./build/renderer-candidates/components -AnvilWeave ./staging/anvilweave
 ```
 
-Verify the loaded module paths in the game process, both movement modes, pose handoff, teardown and rollback. Repeat with AW absent. A missing AW renderer permits the bundled renderer only on its known hosts. On a later host with only command approval, standalone Walking can use basic smooth movement. Actions requires native rendering. A mismatched native module fails its startup checks. Fully restart DFHack after changing native packages.
+Staging copies files and prints hashes. AW maintainers must separately review each binary, its actual ABI and the supported plugin layout. Update the component digest list, ABI metadata, package marker, manifest and host policy in the private build. Keep the verified component report tied to the reviewed hashes.
 
-A compatible native update can then ship in AW alone for players using AW. Changes to the game's Lua structures, graphics API, client ABI or the clients' own checks can still require client updates. Players running standalone need an updated mod for a new host.
+Check the actual module paths, both movement modes, work snapshots, resource handoff, shutdown and rollback on each proposed host. Repeat with missing components, wrong ABI, an unavailable plugin and AW absent. A successful build or self-test alone cannot establish in-game compatibility.

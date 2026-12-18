@@ -6,11 +6,10 @@ local gait = setmetatable({}, {__index=_G})
 local directory = assert(dfhack.findScript('dwarf-actions')):gsub('\\','/'):match('^(.*)/')
 local base = directory..'/internal/dwarf-actions/'
 function supported() return renderer.supported() end
-function aw_path() return renderer.aw_path and renderer.aw_path() end
 function initialize(version)
     if not gait.runtime then
         assert(loadfile(base..'walking.lua','t',gait)){
-            version=version, renderer=renderer, path=base..'dwarf-actions-renderer.dll'}
+            version=version, renderer=renderer}
     end
 end
 
